@@ -119,7 +119,12 @@ def list_serial_ports() -> list[tuple[str, str]]:
     )
 
 
-def probe_port(port_name: str, timeout: float = 0.25) -> Optional[JovyStatus]:
+def probe_port(
+    port_name: str,
+    timeout: float = 0.35,
+    retries: int = 2,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Optional[JovyStatus]:
     """Send status ping AA 02 01 01 to a COM port and return JovyStatus if valid."""
     ser: Optional[serial.Serial] = None
     try:
@@ -132,15 +137,22 @@ def probe_port(port_name: str, timeout: float = 0.25) -> Optional[JovyStatus]:
             timeout=timeout,
             write_timeout=timeout,
         )
-        ser.reset_input_buffer()
-        ser.reset_output_buffer()
-        ser.write(build_frame(b"\x01"))
-        ser.flush()
-        resp = ser.read(10)
-        if len(resp) == 10 and resp[0] == 0x55 and resp[2] == 0x07 and resp[3] == 0x01:
-            return parse_status_packet(resp)
+        time.sleep(0.03)
+        frame = build_frame(b"\x01")
+        for attempt in range(retries):
+            ser.reset_input_buffer()
+            ser.reset_output_buffer()
+            ser.write(frame)
+            ser.flush()
+            resp = ser.read(10)
+            if len(resp) == 10 and resp[0] == 0x55 and resp[2] == 0x07 and resp[3] == 0x01:
+                return parse_status_packet(resp)
+            if attempt + 1 < retries:
+                time.sleep(0.05)
         return None
-    except (serial.SerialException, OSError, ValueError):
+    except (serial.SerialException, OSError, ValueError) as exc:
+        if log_cb and "PermissionError" in str(exc):
+            log_cb(f"{port_name} belegt (Zugriff verweigert – evtl. anderes Programm offen).")
         return None
     finally:
         if ser is not None and ser.is_open:
@@ -150,13 +162,21 @@ def probe_port(port_name: str, timeout: float = 0.25) -> Optional[JovyStatus]:
                 pass
 
 
-def auto_detect_jovy_port() -> Optional[str]:
-    """Scan all COM ports (FTDI first) and return the first responding Jovy RE-7500 port."""
+def auto_detect_jovy_port(
+    preferred_port: Optional[str] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Optional[str]:
+    """Scan all COM ports (preferred & FTDI first) and return the first responding Jovy RE-7500 port."""
     ports = list(serial.tools.list_ports.comports())
-    # Prioritize FTDI devices (VID 0x0403) so we check them first
-    ports.sort(key=lambda p: (0 if p.vid == 0x0403 else 1, p.device))
+    ports.sort(
+        key=lambda p: (
+            0 if (preferred_port and p.device == preferred_port) else 1,
+            0 if p.vid == 0x0403 else 1,
+            p.device,
+        )
+    )
     for p in ports:
-        if probe_port(p.device) is not None:
+        if probe_port(p.device, log_cb=log_cb) is not None:
             return p.device
     return None
 

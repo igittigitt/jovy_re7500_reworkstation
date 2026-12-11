@@ -25,6 +25,7 @@ from jovy_controller import (
     get_profiles_dir,
     list_saved_profiles,
 )
+from jovy_i18n import TRANSLATIONS, load_settings, save_settings
 from jovy_protocol import (
     LH_FAST_REFLOW,
     LH_NAMES,
@@ -66,13 +67,26 @@ class JovyApp(tk.Tk):
         self._plot_start_ts: Optional[float] = None
         self._last_status: Optional[JovyStatus] = None
 
+        self._settings = load_settings()
+        self._lang = self._settings.get("language", "de")
+        if self._lang not in TRANSLATIONS:
+            self._lang = "de"
+        self.var_lang = tk.StringVar(value=self._lang)
+        self._selected_port: Optional[str] = None
+        self._conn_dialog: Optional[tk.Toplevel] = None
+        self._dlg_cmb_port: Optional[ttk.Combobox] = None
+        self._dlg_btn_connect: Optional[ttk.Button] = None
+
         self._presets = get_builtin_presets()
         self._saved_profiles: list[tuple[str, object]] = []
         ensure_default_profiles()
         self._active_curve: CurveProfile = self._presets["Pre-Profile 60°C (Nur Unterhitze)"]
+        self._curve_dirty: bool = False
+        self._current_profile_selection: str = ""
 
+        self._build_menu()
         self._build_ui()
-        self._refresh_ports()
+        self._apply_language()
         self._refresh_saved_profiles(load_first=True)
         self._refresh_curve_table()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -112,13 +126,103 @@ class JovyApp(tk.Tk):
                     port = item[1]
                     if port:
                         self._append_log(f"Jovy RE-7500 automatisch an {port} gefunden.")
-                        self._select_port_in_combo(port)
+                        self._selected_port = port
+                        if self._dlg_cmb_port is not None:
+                            self._select_port_in_combo(port)
                         self._connect_port(port)
                     else:
                         self._append_log("Keine Jovy RE-7500 automatisch gefunden. Bitte Port manuell wählen.")
         except queue.Empty:
             pass
         self.after(100, self._process_ui_queue)
+
+    # ------------------------------------------------------------------
+    # i18n & Menu Bar
+    # ------------------------------------------------------------------
+    def _t(self, key: str, **kwargs) -> str:
+        text = TRANSLATIONS.get(self._lang, TRANSLATIONS["de"]).get(key, key)
+        return text.format(**kwargs) if kwargs else text
+
+    def _set_language(self, lang: str) -> None:
+        if lang not in TRANSLATIONS:
+            return
+        self._lang = lang
+        self.var_lang.set(lang)
+        self._settings["language"] = lang
+        save_settings(self._settings)
+        self._build_menu()
+        self._apply_language()
+
+    def _build_menu(self) -> None:
+        menubar = tk.Menu(self)
+
+        file_menu = tk.Menu(menubar, tearoff=0)
+        file_menu.add_command(label=self._t("menu_load_profile"), command=self._on_open_curve_json)
+        file_menu.add_command(label=self._t("menu_save_profile"), command=self._on_save_curve_json)
+        file_menu.add_command(label=self._t("menu_open_profiles_dir"), command=self._on_open_profiles_dir)
+        file_menu.add_separator()
+        file_menu.add_command(label=self._t("menu_connection"), command=self._open_connection_dialog)
+        file_menu.add_separator()
+        file_menu.add_command(label=self._t("menu_exit"), command=self._on_close)
+        menubar.add_cascade(label=self._t("menu_file"), menu=file_menu)
+
+        settings_menu = tk.Menu(menubar, tearoff=0)
+        lang_menu = tk.Menu(settings_menu, tearoff=0)
+        lang_menu.add_radiobutton(
+            label=self._t("lang_de"),
+            variable=self.var_lang,
+            value="de",
+            command=lambda: self._set_language("de"),
+        )
+        lang_menu.add_radiobutton(
+            label=self._t("lang_en"),
+            variable=self.var_lang,
+            value="en",
+            command=lambda: self._set_language("en"),
+        )
+        settings_menu.add_cascade(label=self._t("menu_language"), menu=lang_menu)
+        menubar.add_cascade(label=self._t("menu_settings"), menu=settings_menu)
+
+        self.config(menu=menubar)
+
+    def _open_connection_dialog(self) -> None:
+        if self._conn_dialog is not None and self._conn_dialog.winfo_exists():
+            self._conn_dialog.lift()
+            self._conn_dialog.focus_force()
+            return
+
+        dlg = tk.Toplevel(self)
+        dlg.title(self._t("conn_dialog_title"))
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        dlg.grab_set()
+        self._conn_dialog = dlg
+
+        frame = ttk.Frame(dlg, padding=12)
+        frame.pack(fill="both", expand=True)
+
+        ttk.Label(frame, text=self._t("conn_port")).grid(row=0, column=0, padx=(0, 6), pady=4, sticky="w")
+        cmb = ttk.Combobox(frame, width=32, state="readonly")
+        cmb.grid(row=0, column=1, padx=4, pady=4)
+        self._dlg_cmb_port = cmb
+
+        ttk.Button(frame, text="↻", width=3, command=self._refresh_ports).grid(row=0, column=2, padx=4, pady=4)
+
+        btn_row = ttk.Frame(frame)
+        btn_row.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        ttk.Button(btn_row, text=self._t("conn_auto"), command=self._on_auto_detect).pack(side="left", padx=(0, 6))
+        btn_conn = ttk.Button(
+            btn_row,
+            text=self._t("conn_disconnect") if self.station.is_connected else self._t("conn_connect"),
+            command=self._on_toggle_connect,
+        )
+        btn_conn.pack(side="left", padx=4)
+        self._dlg_btn_connect = btn_conn
+        ttk.Button(btn_row, text=self._t("conn_close"), command=dlg.destroy).pack(side="right")
+
+        self._refresh_ports()
+        if self._selected_port:
+            self._select_port_in_combo(self._selected_port)
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -128,30 +232,17 @@ class JovyApp(tk.Tk):
         if "clam" in style.theme_names():
             style.theme_use("clam")
 
-        # Top connection & live status bar
+        # Top live status bar + Emergency Stop (Connection moved to File -> Connection...)
         top = ttk.Frame(self, padding=8)
         top.pack(fill="x")
 
-        conn_frame = ttk.LabelFrame(top, text="Verbindung", padding=6)
-        conn_frame.pack(side="left", fill="y", padx=(0, 8))
+        self.stat_frame = ttk.LabelFrame(top, text=self._t("live_status"), padding=6)
+        self.stat_frame.pack(side="left", fill="both", expand=True, padx=(0, 8))
 
-        ttk.Label(conn_frame, text="COM-Port:").grid(row=0, column=0, padx=4)
-        self.cmb_port = ttk.Combobox(conn_frame, width=26, state="readonly")
-        self.cmb_port.grid(row=0, column=1, padx=4)
-
-        ttk.Button(conn_frame, text="↻", width=3, command=self._refresh_ports).grid(row=0, column=2, padx=2)
-        ttk.Button(conn_frame, text="Auto-Finden", command=self._on_auto_detect).grid(row=0, column=3, padx=4)
-        self.btn_connect = ttk.Button(conn_frame, text="Verbinden", command=self._on_toggle_connect)
-        self.btn_connect.grid(row=0, column=4, padx=4)
-
-        # Telemetry badges
-        stat_frame = ttk.LabelFrame(top, text="Live-Status", padding=6)
-        stat_frame.pack(side="left", fill="both", expand=True, padx=(0, 8))
-
-        self.lbl_temp = ttk.Label(stat_frame, text="--- °C", font=("Segoe UI", 22, "bold"), foreground="#b22222")
+        self.lbl_temp = ttk.Label(self.stat_frame, text="--- °C", font=("Segoe UI", 22, "bold"), foreground="#b22222")
         self.lbl_temp.pack(side="left", padx=(6, 18))
 
-        info_grid = ttk.Frame(stat_frame)
+        info_grid = ttk.Frame(self.stat_frame)
         info_grid.pack(side="left", fill="both", expand=True)
 
         self.lbl_lh = ttk.Label(info_grid, text="L.H.: ---", font=("Segoe UI", 10, "bold"), width=18)
@@ -163,13 +254,24 @@ class JovyApp(tk.Tk):
         self.lbl_fan = ttk.Label(info_grid, text="Lüfter: ---", font=("Segoe UI", 10, "bold"), width=18)
         self.lbl_fan.grid(row=1, column=1, sticky="w", padx=4)
 
-        self.lbl_phase = ttk.Label(stat_frame, text="Phase: Bereit", font=("Segoe UI", 10), foreground="#1f4e79")
-        self.lbl_phase.pack(side="right", padx=8)
+        right_status = ttk.Frame(self.stat_frame)
+        right_status.pack(side="right", padx=8)
+        self.lbl_conn_badge = ttk.Label(
+            right_status,
+            text=self._t("conn_status_disconnected"),
+            font=("Segoe UI", 9, "bold"),
+            foreground="#888888",
+            cursor="hand2",
+        )
+        self.lbl_conn_badge.pack(anchor="e")
+        self.lbl_conn_badge.bind("<Button-1>", lambda _e: self._open_connection_dialog())
+        self.lbl_phase = ttk.Label(right_status, text="Phase: Bereit", font=("Segoe UI", 10), foreground="#1f4e79")
+        self.lbl_phase.pack(anchor="e")
 
         # Emergency Stop button
         self.btn_estop = tk.Button(
             top,
-            text="NOT-AUS\n(HEIZER AUS)",
+            text=self._t("estop"),
             bg="#cc0000",
             fg="white",
             activebackground="#990000",
@@ -192,118 +294,141 @@ class JovyApp(tk.Tk):
         # Left Notebook Tabs
         self.notebook = ttk.Notebook(left_frame)
         self.notebook.pack(fill="both", expand=True)
+        self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self._redraw_chart())
 
         self._build_simple_tab()
         self._build_curve_tab()
         self._build_manual_tab()
 
         # Right side: Live Plot + Log
-        plot_frame = ttk.LabelFrame(right_frame, text="Temperaturverlauf (Soll vs. Ist)", padding=6)
-        plot_frame.pack(fill="both", expand=True)
+        self.plot_frame = ttk.LabelFrame(right_frame, text=self._t("plot_title"), padding=6)
+        self.plot_frame.pack(fill="both", expand=True)
 
-        self.canvas = tk.Canvas(plot_frame, bg="#ffffff", highlightthickness=1, highlightbackground="#cccccc")
+        self.canvas = tk.Canvas(self.plot_frame, bg="#ffffff", highlightthickness=1, highlightbackground="#cccccc")
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda _e: self._redraw_chart())
 
-        plot_btns = ttk.Frame(plot_frame)
+        plot_btns = ttk.Frame(self.plot_frame)
         plot_btns.pack(fill="x", pady=(6, 0))
-        ttk.Button(plot_btns, text="Graph leeren", command=self._on_clear_graph).pack(side="left", padx=4)
-        ttk.Button(plot_btns, text="CSV exportieren...", command=self._on_export_csv).pack(side="left", padx=4)
-        self.lbl_delta = ttk.Label(plot_btns, text="Soll/Ist: ---", font=("Segoe UI", 9, "bold"), foreground="#444444")
+        self.btn_clear_graph = ttk.Button(plot_btns, text=self._t("btn_clear_graph"), command=self._on_clear_graph)
+        self.btn_clear_graph.pack(side="left", padx=4)
+        self.btn_export_csv = ttk.Button(plot_btns, text=self._t("btn_export_csv"), command=self._on_export_csv)
+        self.btn_export_csv.pack(side="left", padx=4)
+        self.lbl_delta = ttk.Label(plot_btns, text=self._t("soll_ist_none"), font=("Segoe UI", 9, "bold"), foreground="#444444")
         self.lbl_delta.pack(side="left", padx=12)
-        ttk.Label(plot_btns, text="Legende:  — Ist (T/C)   - - Soll   ░ Korridor", foreground="#444444").pack(side="right", padx=6)
+        self.lbl_legend = ttk.Label(plot_btns, text=self._t("legend"), foreground="#444444")
+        self.lbl_legend.pack(side="right", padx=6)
 
-        log_frame = ttk.LabelFrame(right_frame, text="Protokoll / Meldungen", padding=4)
-        log_frame.pack(fill="x", pady=(6, 0))
-        self.txt_log = tk.Text(log_frame, height=8, state="disabled", font=("Consolas", 9), wrap="word")
-        scroll_log = ttk.Scrollbar(log_frame, orient="vertical", command=self.txt_log.yview)
+        self.log_frame = ttk.LabelFrame(right_frame, text=self._t("log_title"), padding=4)
+        self.log_frame.pack(fill="x", pady=(6, 0))
+        self.txt_log = tk.Text(self.log_frame, height=8, state="disabled", font=("Consolas", 9), wrap="word")
+        scroll_log = ttk.Scrollbar(self.log_frame, orient="vertical", command=self.txt_log.yview)
         self.txt_log.configure(yscrollcommand=scroll_log.set)
         self.txt_log.pack(side="left", fill="both", expand=True)
         scroll_log.pack(side="right", fill="y")
 
     def _build_simple_tab(self) -> None:
-        tab = ttk.Frame(self.notebook, padding=10)
-        self.notebook.add(tab, text="Einfaches Programm")
+        self.tab_simple = ttk.Frame(self.notebook, padding=10)
+        self.notebook.add(self.tab_simple, text=self._t("tab_simple"))
 
         self.var_simple_heater = tk.StringVar(value="LH_ONLY")
-        hf = ttk.LabelFrame(tab, text="Aktive Heizer", padding=8)
-        hf.pack(fill="x", pady=(0, 8))
-        ttk.Radiobutton(hf, text="Nur Unterhitze (L.H.)", variable=self.var_simple_heater, value="LH_ONLY").pack(anchor="w")
-        ttk.Radiobutton(hf, text="Nur Oberhitze (U.H.)", variable=self.var_simple_heater, value="UH_ONLY").pack(anchor="w")
-        ttk.Radiobutton(hf, text="Beides (Unterhitze + Oberhitze)", variable=self.var_simple_heater, value="BOTH").pack(anchor="w")
+        self.hf_simple = ttk.LabelFrame(self.tab_simple, text=self._t("simple_heaters"), padding=8)
+        self.hf_simple.pack(fill="x", pady=(0, 8))
+        self.rb_lh_only = ttk.Radiobutton(self.hf_simple, text=self._t("simple_lh_only"), variable=self.var_simple_heater, value="LH_ONLY")
+        self.rb_lh_only.pack(anchor="w")
+        self.rb_uh_only = ttk.Radiobutton(self.hf_simple, text=self._t("simple_uh_only"), variable=self.var_simple_heater, value="UH_ONLY")
+        self.rb_uh_only.pack(anchor="w")
+        self.rb_both = ttk.Radiobutton(self.hf_simple, text=self._t("simple_both"), variable=self.var_simple_heater, value="BOTH")
+        self.rb_both.pack(anchor="w")
 
-        pf = ttk.LabelFrame(tab, text="Parameter", padding=8)
-        pf.pack(fill="x", pady=(0, 8))
+        self.pf_simple = ttk.LabelFrame(self.tab_simple, text=self._t("simple_params"), padding=8)
+        self.pf_simple.pack(fill="x", pady=(0, 8))
 
-        ttk.Label(pf, text="Zieltemperatur X (°C):").grid(row=0, column=0, sticky="w", pady=3)
+        self.lbl_s_target = ttk.Label(self.pf_simple, text=self._t("simple_target"))
+        self.lbl_s_target.grid(row=0, column=0, sticky="w", pady=3)
         self.var_simple_target = tk.DoubleVar(value=120.0)
-        ttk.Spinbox(pf, from_=30, to=280, increment=5, textvariable=self.var_simple_target, width=10).grid(row=0, column=1, sticky="w", padx=6)
+        ttk.Spinbox(self.pf_simple, from_=30, to=280, increment=5, textvariable=self.var_simple_target, width=10).grid(row=0, column=1, sticky="w", padx=6)
 
-        ttk.Label(pf, text="Max. Unterhitze-Stufe:").grid(row=1, column=0, sticky="w", pady=3)
+        self.lbl_s_lh = ttk.Label(self.pf_simple, text=self._t("simple_lh_max"))
+        self.lbl_s_lh.grid(row=1, column=0, sticky="w", pady=3)
         self.var_simple_lh = tk.StringVar(value="REFLOW")
-        ttk.Combobox(pf, textvariable=self.var_simple_lh, values=["PREHEAT", "REFLOW", "FAST REFLOW"], state="readonly", width=14).grid(row=1, column=1, sticky="w", padx=6)
+        ttk.Combobox(self.pf_simple, textvariable=self.var_simple_lh, values=["PREHEAT", "REFLOW", "FAST REFLOW"], state="readonly", width=14).grid(row=1, column=1, sticky="w", padx=6)
 
-        ttk.Label(pf, text="Max. Oberhitze-Stufe:").grid(row=2, column=0, sticky="w", pady=3)
+        self.lbl_s_uh = ttk.Label(self.pf_simple, text=self._t("simple_uh_max"))
+        self.lbl_s_uh.grid(row=2, column=0, sticky="w", pady=3)
         self.var_simple_uh = tk.StringVar(value="REFLOW")
-        ttk.Combobox(pf, textvariable=self.var_simple_uh, values=["REFLOW", "FAST REFLOW"], state="readonly", width=14).grid(row=2, column=1, sticky="w", padx=6)
+        ttk.Combobox(self.pf_simple, textvariable=self.var_simple_uh, values=["REFLOW", "FAST REFLOW"], state="readonly", width=14).grid(row=2, column=1, sticky="w", padx=6)
 
-        ttk.Label(pf, text="Haltezeit (Sek., 0 = unbegrenzt):").grid(row=3, column=0, sticky="w", pady=3)
+        self.lbl_s_hold = ttk.Label(self.pf_simple, text=self._t("simple_hold"))
+        self.lbl_s_hold.grid(row=3, column=0, sticky="w", pady=3)
         self.var_simple_hold = tk.IntVar(value=120)
-        ttk.Spinbox(pf, from_=0, to=3600, increment=10, textvariable=self.var_simple_hold, width=10).grid(row=3, column=1, sticky="w", padx=6)
+        ttk.Spinbox(self.pf_simple, from_=0, to=3600, increment=10, textvariable=self.var_simple_hold, width=10).grid(row=3, column=1, sticky="w", padx=6)
 
-        ttk.Label(pf, text="Regel-Hysterese (°C):").grid(row=4, column=0, sticky="w", pady=3)
+        self.lbl_s_hyst = ttk.Label(self.pf_simple, text=self._t("simple_hyst"))
+        self.lbl_s_hyst.grid(row=4, column=0, sticky="w", pady=3)
         self.var_simple_hyst = tk.DoubleVar(value=2.0)
-        ttk.Spinbox(pf, from_=0.5, to=15.0, increment=0.5, textvariable=self.var_simple_hyst, width=10).grid(row=4, column=1, sticky="w", padx=6)
+        ttk.Spinbox(self.pf_simple, from_=0.5, to=15.0, increment=0.5, textvariable=self.var_simple_hyst, width=10).grid(row=4, column=1, sticky="w", padx=6)
 
         self.var_simple_cool = tk.BooleanVar(value=False)
-        ttk.Checkbutton(pf, text="Nach Haltezeit auf 60°C abkühlen (Lüfter im Park Mode)", variable=self.var_simple_cool).grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 2))
+        self.chk_s_cool = ttk.Checkbutton(self.pf_simple, text=self._t("simple_cool"), variable=self.var_simple_cool)
+        self.chk_s_cool.grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 2))
 
-        bf = ttk.Frame(tab)
+        bf = ttk.Frame(self.tab_simple)
         bf.pack(fill="x", pady=6)
-        ttk.Button(bf, text="▶ Einfaches Programm starten", command=self._on_start_simple).pack(side="left", expand=True, fill="x", padx=(0, 4))
-        ttk.Button(bf, text="■ Stoppen", command=self._on_stop_program).pack(side="left", expand=True, fill="x", padx=(4, 0))
+        self.btn_start_simple = ttk.Button(bf, text=self._t("btn_start_simple"), command=self._on_start_simple)
+        self.btn_start_simple.pack(side="left", expand=True, fill="x", padx=(0, 4))
+        self.btn_stop_simple = ttk.Button(bf, text=self._t("btn_stop"), command=self._on_stop_program)
+        self.btn_stop_simple.pack(side="left", expand=True, fill="x", padx=(4, 0))
 
-        hint = (
-            "Hinweis: Da die RE-7500 nur feste Heizstufen kennt, schaltet die Software "
-            "bei Erreichen der Zieltemperatur X automatisch zwischen AUS und der gewählten "
-            "Maximal-Stufe um (Zweipunkt-Regelung)."
-        )
-        ttk.Label(tab, text=hint, wraplength=420, foreground="#555555").pack(anchor="w", pady=(8, 0))
+        self.lbl_s_hint = ttk.Label(self.tab_simple, text=self._t("simple_hint"), wraplength=420, foreground="#555555")
+        self.lbl_s_hint.pack(anchor="w", pady=(8, 0))
 
     def _build_curve_tab(self) -> None:
-        tab = ttk.Frame(self.notebook, padding=10)
-        self.notebook.add(tab, text="Kurven-Editor")
+        self.tab_curve = ttk.Frame(self.notebook, padding=10)
+        self.notebook.add(self.tab_curve, text=self._t("tab_curve"))
 
-        # AppData Profiles + Load/Save JSON
-        top_row = ttk.Frame(tab)
+        # Profiles dropdown (switches immediately on selection)
+        top_row = ttk.Frame(self.tab_curve)
         top_row.pack(fill="x", pady=(0, 4))
-        ttk.Label(top_row, text="Profil (%APPDATA%):").pack(side="left")
+        self.lbl_c_prof = ttk.Label(top_row, text=self._t("curve_profile_lbl"))
+        self.lbl_c_prof.pack(side="left")
         self.var_preset = tk.StringVar()
-        self.cmb_profiles = ttk.Combobox(top_row, textvariable=self.var_preset, state="readonly", width=26)
-        self.cmb_profiles.pack(side="left", padx=4)
-        ttk.Button(top_row, text="Laden", command=self._on_load_preset).pack(side="left", padx=2)
-        ttk.Button(top_row, text="↻", width=3, command=self._refresh_saved_profiles).pack(side="left", padx=2)
+        self.cmb_profiles = ttk.Combobox(top_row, textvariable=self.var_preset, state="readonly", width=34)
+        self.cmb_profiles.pack(side="left", padx=4, fill="x", expand=True)
+        self.cmb_profiles.bind("<<ComboboxSelected>>", self._on_profile_selected)
 
-        name_row = ttk.Frame(tab)
+        name_row = ttk.Frame(self.tab_curve)
         name_row.pack(fill="x", pady=(0, 4))
-        ttk.Label(name_row, text="Profilname:").pack(side="left")
+        self.lbl_c_name = ttk.Label(name_row, text=self._t("curve_name_lbl"))
+        self.lbl_c_name.pack(side="left")
         self.var_curve_name = tk.StringVar(value=self._active_curve.name)
-        ttk.Entry(name_row, textvariable=self.var_curve_name, width=26).pack(side="left", padx=4, fill="x", expand=True)
-        ttk.Button(name_row, text="In AppData speichern", command=self._on_save_appdata_profile).pack(side="right", padx=2)
+        ent_cname = ttk.Entry(name_row, textvariable=self.var_curve_name, width=26)
+        ent_cname.pack(side="left", padx=4, fill="x", expand=True)
+        ent_cname.bind("<KeyRelease>", lambda _e: self._mark_curve_dirty())
+        self.btn_c_save_app = ttk.Button(name_row, text=self._t("btn_save_appdata"), command=self._on_save_appdata_profile)
+        self.btn_c_save_app.pack(side="right", padx=2)
 
-        file_row = ttk.Frame(tab)
+        file_row = ttk.Frame(self.tab_curve)
         file_row.pack(fill="x", pady=(0, 6))
-        ttk.Button(file_row, text="Neu", width=5, command=self._on_new_curve).pack(side="left", padx=(0, 2))
-        ttk.Button(file_row, text="Öffnen...", command=self._on_open_curve_json).pack(side="left", padx=2)
-        ttk.Button(file_row, text="Speichern...", command=self._on_save_curve_json).pack(side="left", padx=2)
-        ttk.Button(file_row, text="Ordner", command=self._on_open_profiles_dir).pack(side="left", padx=2)
+        self.btn_c_new = ttk.Button(file_row, text=self._t("btn_new"), width=5, command=self._on_new_curve)
+        self.btn_c_new.pack(side="left", padx=(0, 2))
+        self.btn_c_open = ttk.Button(file_row, text=self._t("btn_open"), command=self._on_open_curve_json)
+        self.btn_c_open.pack(side="left", padx=2)
+        self.btn_c_save = ttk.Button(file_row, text=self._t("btn_save"), command=self._on_save_curve_json)
+        self.btn_c_save.pack(side="left", padx=2)
+        self.btn_c_dir = ttk.Button(file_row, text=self._t("btn_folder"), command=self._on_open_profiles_dir)
+        self.btn_c_dir.pack(side="left", padx=2)
 
-        param_row = ttk.Frame(tab)
+        param_row = ttk.Frame(self.tab_curve)
         param_row.pack(fill="x", pady=(0, 6))
-        ttk.Label(param_row, text="Hysterese (°C):").pack(side="left")
+        self.lbl_c_hyst = ttk.Label(param_row, text=self._t("curve_hyst_lbl"))
+        self.lbl_c_hyst.pack(side="left")
         self.var_curve_hyst = tk.DoubleVar(value=2.0)
-        ttk.Spinbox(param_row, from_=0.5, to=15.0, increment=0.5, textvariable=self.var_curve_hyst, width=5).pack(side="left", padx=(4, 12))
-        ttk.Label(param_row, text="Toleranz-Korridor (±°C):").pack(side="left")
+        sb_hyst = ttk.Spinbox(param_row, from_=0.5, to=15.0, increment=0.5, textvariable=self.var_curve_hyst, width=5, command=self._mark_curve_dirty)
+        sb_hyst.pack(side="left", padx=(4, 12))
+        sb_hyst.bind("<KeyRelease>", lambda _e: self._mark_curve_dirty())
+        self.lbl_c_corr = ttk.Label(param_row, text=self._t("curve_corr_lbl"))
+        self.lbl_c_corr.pack(side="left")
         self.var_curve_corridor = tk.DoubleVar(value=5.0)
         sb_corr = ttk.Spinbox(param_row, from_=1.0, to=30.0, increment=1.0, textvariable=self.var_curve_corridor, width=5, command=self._on_corridor_changed)
         sb_corr.pack(side="left", padx=4)
@@ -311,13 +436,7 @@ class JovyApp(tk.Tk):
 
         # Segment table
         cols = ("name", "dur", "temp", "lh", "uh", "fan")
-        self.tree_curve = ttk.Treeview(tab, columns=cols, show="headings", height=7)
-        self.tree_curve.heading("name", text="Segment")
-        self.tree_curve.heading("dur", text="Dauer(s)")
-        self.tree_curve.heading("temp", text="Ziel(°C)")
-        self.tree_curve.heading("lh", text="L.H.")
-        self.tree_curve.heading("uh", text="U.H.")
-        self.tree_curve.heading("fan", text="Lüfter")
+        self.tree_curve = ttk.Treeview(self.tab_curve, columns=cols, show="headings", height=7)
         self.tree_curve.column("name", width=130)
         self.tree_curve.column("dur", width=55, anchor="center")
         self.tree_curve.column("temp", width=55, anchor="center")
@@ -328,8 +447,8 @@ class JovyApp(tk.Tk):
         self.tree_curve.bind("<<TreeviewSelect>>", self._on_select_segment)
 
         # Segment editor fields
-        ed = ttk.LabelFrame(tab, text="Segment bearbeiten", padding=6)
-        ed.pack(fill="x", pady=(0, 6))
+        self.ed_frame = ttk.LabelFrame(self.tab_curve, text=self._t("seg_edit_title"), padding=6)
+        self.ed_frame.pack(fill="x", pady=(0, 6))
 
         self.var_seg_name = tk.StringVar(value="Segment")
         self.var_seg_dur = tk.IntVar(value=60)
@@ -338,85 +457,182 @@ class JovyApp(tk.Tk):
         self.var_seg_uh = tk.StringVar(value="OFF")
         self.var_seg_fan = tk.BooleanVar(value=False)
 
-        ttk.Label(ed, text="Name:").grid(row=0, column=0, sticky="w")
-        ttk.Entry(ed, textvariable=self.var_seg_name, width=18).grid(row=0, column=1, padx=4, pady=2, sticky="w")
-        ttk.Label(ed, text="Dauer (s):").grid(row=0, column=2, sticky="w")
-        ttk.Spinbox(ed, from_=5, to=3600, increment=5, textvariable=self.var_seg_dur, width=7).grid(row=0, column=3, padx=4, pady=2, sticky="w")
+        self.lbl_seg_name = ttk.Label(self.ed_frame, text=self._t("seg_name"))
+        self.lbl_seg_name.grid(row=0, column=0, sticky="w")
+        ttk.Entry(self.ed_frame, textvariable=self.var_seg_name, width=18).grid(row=0, column=1, padx=4, pady=2, sticky="w")
+        self.lbl_seg_dur = ttk.Label(self.ed_frame, text=self._t("seg_dur"))
+        self.lbl_seg_dur.grid(row=0, column=2, sticky="w")
+        ttk.Spinbox(self.ed_frame, from_=5, to=3600, increment=5, textvariable=self.var_seg_dur, width=7).grid(row=0, column=3, padx=4, pady=2, sticky="w")
 
-        ttk.Label(ed, text="Ziel (°C):").grid(row=1, column=0, sticky="w")
-        ttk.Spinbox(ed, from_=20, to=280, increment=5, textvariable=self.var_seg_temp, width=7).grid(row=1, column=1, padx=4, pady=2, sticky="w")
-        ttk.Checkbutton(ed, text="Kühllüfter AN (Heizer AUS)", variable=self.var_seg_fan).grid(row=1, column=2, columnspan=2, sticky="w")
+        self.lbl_seg_temp = ttk.Label(self.ed_frame, text=self._t("seg_temp"))
+        self.lbl_seg_temp.grid(row=1, column=0, sticky="w")
+        ttk.Spinbox(self.ed_frame, from_=20, to=280, increment=5, textvariable=self.var_seg_temp, width=7).grid(row=1, column=1, padx=4, pady=2, sticky="w")
+        self.chk_seg_fan = ttk.Checkbutton(self.ed_frame, text=self._t("seg_fan"), variable=self.var_seg_fan)
+        self.chk_seg_fan.grid(row=1, column=2, columnspan=2, sticky="w")
 
-        ttk.Label(ed, text="L.H. Max:").grid(row=2, column=0, sticky="w")
-        ttk.Combobox(ed, textvariable=self.var_seg_lh, values=["OFF", "PREHEAT", "REFLOW", "FAST REFLOW"], state="readonly", width=12).grid(row=2, column=1, padx=4, pady=2, sticky="w")
-        ttk.Label(ed, text="U.H. Max:").grid(row=2, column=2, sticky="w")
-        ttk.Combobox(ed, textvariable=self.var_seg_uh, values=["OFF", "REFLOW", "FAST REFLOW"], state="readonly", width=12).grid(row=2, column=3, padx=4, pady=2, sticky="w")
+        self.lbl_seg_lh = ttk.Label(self.ed_frame, text=self._t("seg_lh"))
+        self.lbl_seg_lh.grid(row=2, column=0, sticky="w")
+        ttk.Combobox(self.ed_frame, textvariable=self.var_seg_lh, values=["OFF", "PREHEAT", "REFLOW", "FAST REFLOW"], state="readonly", width=12).grid(row=2, column=1, padx=4, pady=2, sticky="w")
+        self.lbl_seg_uh = ttk.Label(self.ed_frame, text=self._t("seg_uh"))
+        self.lbl_seg_uh.grid(row=2, column=2, sticky="w")
+        ttk.Combobox(self.ed_frame, textvariable=self.var_seg_uh, values=["OFF", "REFLOW", "FAST REFLOW"], state="readonly", width=12).grid(row=2, column=3, padx=4, pady=2, sticky="w")
 
-        eb = ttk.Frame(ed)
+        eb = ttk.Frame(self.ed_frame)
         eb.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(6, 0))
-        ttk.Button(eb, text="+ Neu", command=self._on_add_segment).pack(side="left", padx=2)
-        ttk.Button(eb, text="Übernehmen", command=self._on_update_segment).pack(side="left", padx=2)
-        ttk.Button(eb, text="Löschen", command=self._on_delete_segment).pack(side="left", padx=2)
+        self.btn_seg_add = ttk.Button(eb, text=self._t("btn_seg_add"), command=self._on_add_segment)
+        self.btn_seg_add.pack(side="left", padx=2)
+        self.btn_seg_apply = ttk.Button(eb, text=self._t("btn_seg_apply"), command=self._on_update_segment)
+        self.btn_seg_apply.pack(side="left", padx=2)
+        self.btn_seg_del = ttk.Button(eb, text=self._t("btn_seg_del"), command=self._on_delete_segment)
+        self.btn_seg_del.pack(side="left", padx=2)
         ttk.Button(eb, text="▲", width=3, command=lambda: self._on_move_segment(-1)).pack(side="right", padx=2)
         ttk.Button(eb, text="▼", width=3, command=lambda: self._on_move_segment(1)).pack(side="right", padx=2)
 
-        run_row = ttk.Frame(tab)
+        run_row = ttk.Frame(self.tab_curve)
         run_row.pack(fill="x")
-        ttk.Button(run_row, text="▶ Kurvenprofil starten", command=self._on_start_curve).pack(side="left", expand=True, fill="x", padx=(0, 4))
-        ttk.Button(run_row, text="■ Stoppen", command=self._on_stop_program).pack(side="left", expand=True, fill="x", padx=(4, 0))
+        self.btn_start_curve = ttk.Button(run_row, text=self._t("btn_start_curve"), command=self._on_start_curve)
+        self.btn_start_curve.pack(side="left", expand=True, fill="x", padx=(0, 4))
+        self.btn_stop_curve = ttk.Button(run_row, text=self._t("btn_stop"), command=self._on_stop_program)
+        self.btn_stop_curve.pack(side="left", expand=True, fill="x", padx=(4, 0))
 
     def _build_manual_tab(self) -> None:
-        tab = ttk.Frame(self.notebook, padding=10)
-        self.notebook.add(tab, text="Manuell & Sicherheit")
+        self.tab_manual = ttk.Frame(self.notebook, padding=10)
+        self.notebook.add(self.tab_manual, text=self._t("tab_manual"))
 
-        lhf = ttk.LabelFrame(tab, text="Unterhitze (Lower Heater) direkt schalten", padding=8)
-        lhf.pack(fill="x", pady=(0, 8))
+        self.lhf_manual = ttk.LabelFrame(self.tab_manual, text=self._t("man_lh"), padding=8)
+        self.lhf_manual.pack(fill="x", pady=(0, 8))
         for lvl, name in LH_NAMES.items():
-            ttk.Button(lhf, text=name, command=lambda l=lvl: self._on_manual_lh(l)).pack(side="left", expand=True, fill="x", padx=2)
+            ttk.Button(self.lhf_manual, text=name, command=lambda l=lvl: self._on_manual_lh(l)).pack(side="left", expand=True, fill="x", padx=2)
 
-        uhf = ttk.LabelFrame(tab, text="Oberhitze (Upper Heater) direkt schalten (nur NORMAL MODE)", padding=8)
-        uhf.pack(fill="x", pady=(0, 8))
+        self.uhf_manual = ttk.LabelFrame(self.tab_manual, text=self._t("man_uh"), padding=8)
+        self.uhf_manual.pack(fill="x", pady=(0, 8))
         for lvl, name in UH_NAMES.items():
-            ttk.Button(uhf, text=name, command=lambda l=lvl: self._on_manual_uh(l)).pack(side="left", expand=True, fill="x", padx=2)
+            ttk.Button(self.uhf_manual, text=name, command=lambda l=lvl: self._on_manual_uh(l)).pack(side="left", expand=True, fill="x", padx=2)
 
-        misc = ttk.LabelFrame(tab, text="Lüfter & Hardware-Funktionen", padding=8)
-        misc.pack(fill="x", pady=(0, 8))
-        ttk.Button(misc, text="Kühllüfter Umschalten (Park Mode)", command=self._on_manual_fan).pack(fill="x", pady=2)
-        ttk.Button(misc, text="Buzzer Piep", command=self._on_manual_buzzer).pack(fill="x", pady=2)
-        ttk.Button(misc, text="Hardware Cancel (AA F6 01 F5)", command=self._on_manual_cancel).pack(fill="x", pady=2)
+        self.misc_manual = ttk.LabelFrame(self.tab_manual, text=self._t("man_misc"), padding=8)
+        self.misc_manual.pack(fill="x", pady=(0, 8))
+        self.btn_man_fan = ttk.Button(self.misc_manual, text=self._t("btn_man_fan"), command=self._on_manual_fan)
+        self.btn_man_fan.pack(fill="x", pady=2)
+        self.btn_man_buzzer = ttk.Button(self.misc_manual, text=self._t("btn_man_buzzer"), command=self._on_manual_buzzer)
+        self.btn_man_buzzer.pack(fill="x", pady=2)
+        self.btn_man_cancel = ttk.Button(self.misc_manual, text=self._t("btn_man_cancel"), command=self._on_manual_cancel)
+        self.btn_man_cancel.pack(fill="x", pady=2)
 
-        saf = ttk.LabelFrame(tab, text="Sicherheit", padding=8)
-        saf.pack(fill="x")
-        ttk.Label(saf, text="Max. Sicherheits-Temperatur (°C):").grid(row=0, column=0, sticky="w")
+        self.saf_manual = ttk.LabelFrame(self.tab_manual, text=self._t("man_safety"), padding=8)
+        self.saf_manual.pack(fill="x")
+        self.lbl_saf_max = ttk.Label(self.saf_manual, text=self._t("man_safety_max"))
+        self.lbl_saf_max.grid(row=0, column=0, sticky="w")
         self.var_safety_max = tk.DoubleVar(value=260.0)
-        sb = ttk.Spinbox(saf, from_=100, to=320, increment=5, textvariable=self.var_safety_max, width=8, command=self._on_safety_changed)
+        sb = ttk.Spinbox(self.saf_manual, from_=100, to=320, increment=5, textvariable=self.var_safety_max, width=8, command=self._on_safety_changed)
         sb.grid(row=0, column=1, padx=6)
         sb.bind("<FocusOut>", lambda _e: self._on_safety_changed())
+
+    def _apply_language(self) -> None:
+        self.title(self._t("app_title"))
+        self.stat_frame.configure(text=self._t("live_status"))
+        self.btn_estop.configure(text=self._t("estop"))
+        self.plot_frame.configure(text=self._t("plot_title"))
+        self.btn_clear_graph.configure(text=self._t("btn_clear_graph"))
+        self.btn_export_csv.configure(text=self._t("btn_export_csv"))
+        self.lbl_legend.configure(text=self._t("legend"))
+        self.log_frame.configure(text=self._t("log_title"))
+
+        self.notebook.tab(self.tab_simple, text=self._t("tab_simple"))
+        self.notebook.tab(self.tab_curve, text=self._t("tab_curve"))
+        self.notebook.tab(self.tab_manual, text=self._t("tab_manual"))
+
+        self.hf_simple.configure(text=self._t("simple_heaters"))
+        self.rb_lh_only.configure(text=self._t("simple_lh_only"))
+        self.rb_uh_only.configure(text=self._t("simple_uh_only"))
+        self.rb_both.configure(text=self._t("simple_both"))
+        self.pf_simple.configure(text=self._t("simple_params"))
+        self.lbl_s_target.configure(text=self._t("simple_target"))
+        self.lbl_s_lh.configure(text=self._t("simple_lh_max"))
+        self.lbl_s_uh.configure(text=self._t("simple_uh_max"))
+        self.lbl_s_hold.configure(text=self._t("simple_hold"))
+        self.lbl_s_hyst.configure(text=self._t("simple_hyst"))
+        self.chk_s_cool.configure(text=self._t("simple_cool"))
+        self.btn_start_simple.configure(text=self._t("btn_start_simple"))
+        self.btn_stop_simple.configure(text=self._t("btn_stop"))
+        self.lbl_s_hint.configure(text=self._t("simple_hint"))
+
+        self.lbl_c_prof.configure(text=self._t("curve_profile_lbl"))
+        self.lbl_c_name.configure(text=self._t("curve_name_lbl"))
+        self.btn_c_save_app.configure(text=self._t("btn_save_appdata"))
+        self.btn_c_new.configure(text=self._t("btn_new"))
+        self.btn_c_open.configure(text=self._t("btn_open"))
+        self.btn_c_save.configure(text=self._t("btn_save"))
+        self.btn_c_dir.configure(text=self._t("btn_folder"))
+        self.lbl_c_hyst.configure(text=self._t("curve_hyst_lbl"))
+        self.lbl_c_corr.configure(text=self._t("curve_corr_lbl"))
+
+        self.tree_curve.heading("name", text=self._t("col_seg"))
+        self.tree_curve.heading("dur", text=self._t("col_dur"))
+        self.tree_curve.heading("temp", text=self._t("col_temp"))
+        self.tree_curve.heading("lh", text=self._t("col_lh"))
+        self.tree_curve.heading("uh", text=self._t("col_uh"))
+        self.tree_curve.heading("fan", text=self._t("col_fan"))
+
+        self.ed_frame.configure(text=self._t("seg_edit_title"))
+        self.lbl_seg_name.configure(text=self._t("seg_name"))
+        self.lbl_seg_dur.configure(text=self._t("seg_dur"))
+        self.lbl_seg_temp.configure(text=self._t("seg_temp"))
+        self.chk_seg_fan.configure(text=self._t("seg_fan"))
+        self.lbl_seg_lh.configure(text=self._t("seg_lh"))
+        self.lbl_seg_uh.configure(text=self._t("seg_uh"))
+        self.btn_seg_add.configure(text=self._t("btn_seg_add"))
+        self.btn_seg_apply.configure(text=self._t("btn_seg_apply"))
+        self.btn_seg_del.configure(text=self._t("btn_seg_del"))
+        self.btn_start_curve.configure(text=self._t("btn_start_curve"))
+        self.btn_stop_curve.configure(text=self._t("btn_stop"))
+
+        self.lhf_manual.configure(text=self._t("man_lh"))
+        self.uhf_manual.configure(text=self._t("man_uh"))
+        self.misc_manual.configure(text=self._t("man_misc"))
+        self.btn_man_fan.configure(text=self._t("btn_man_fan"))
+        self.btn_man_buzzer.configure(text=self._t("btn_man_buzzer"))
+        self.btn_man_cancel.configure(text=self._t("btn_man_cancel"))
+        self.saf_manual.configure(text=self._t("man_safety"))
+        self.lbl_saf_max.configure(text=self._t("man_safety_max"))
+
+        if self.station.is_connected and self.station.port_name:
+            self.lbl_conn_badge.configure(
+                text=self._t("conn_status_connected", port=self.station.port_name),
+                foreground="#007700",
+            )
+        else:
+            self.lbl_conn_badge.configure(text=self._t("conn_status_disconnected"), foreground="#888888")
 
     # ------------------------------------------------------------------
     # Connection & Polling
     # ------------------------------------------------------------------
     def _refresh_ports(self) -> None:
+        if self._dlg_cmb_port is None or not self._dlg_cmb_port.winfo_exists():
+            return
         ports = list_serial_ports()
         items = [f"{dev} - {desc}" for dev, desc in ports]
-        self.cmb_port["values"] = items
-        if items and not self.cmb_port.get():
-            self.cmb_port.current(0)
+        self._dlg_cmb_port["values"] = items
+        if items and not self._dlg_cmb_port.get():
+            self._dlg_cmb_port.current(0)
 
     def _select_port_in_combo(self, port_name: str) -> None:
         self._refresh_ports()
-        for idx, val in enumerate(self.cmb_port["values"]):
+        if self._dlg_cmb_port is None or not self._dlg_cmb_port.winfo_exists():
+            return
+        for idx, val in enumerate(self._dlg_cmb_port["values"]):
             if val.startswith(port_name + " "):
-                self.cmb_port.current(idx)
+                self._dlg_cmb_port.current(idx)
                 return
 
     def _on_auto_detect(self) -> None:
         if self.station.is_connected:
+            self._append_log(f"Bereits mit {self.station.port_name} verbunden.")
             return
         self._append_log("Suche Jovy RE-7500 auf allen COM-Ports...")
+        pref = self._settings.get("last_port")
 
         def worker() -> None:
-            port = auto_detect_jovy_port()
+            port = auto_detect_jovy_port(preferred_port=pref, log_cb=self.log_threadsafe)
             self._ui_queue.put(("auto_found", port))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -425,23 +641,36 @@ class JovyApp(tk.Tk):
         if self.station.is_connected:
             self._disconnect()
         else:
-            sel = self.cmb_port.get()
+            if self._dlg_cmb_port is None or not self._dlg_cmb_port.winfo_exists():
+                self._open_connection_dialog()
+                return
+            sel = self._dlg_cmb_port.get()
             if not sel:
                 messagebox.showinfo("Port wählen", "Bitte einen COM-Port auswählen.")
                 return
             port = sel.split(" - ", 1)[0].strip()
+            self._selected_port = port
             self._connect_port(port)
 
     def _connect_port(self, port: str) -> None:
         try:
             status = self.station.connect(port)
-            self.btn_connect.configure(text="Trennen")
+            self._selected_port = port
+            self._settings["last_port"] = port
+            save_settings(self._settings)
+            self.lbl_conn_badge.configure(
+                text=self._t("conn_status_connected", port=port),
+                foreground="#007700",
+            )
+            if self._dlg_btn_connect is not None and self._dlg_btn_connect.winfo_exists():
+                self._dlg_btn_connect.configure(text=self._t("conn_disconnect"))
             self._handle_status_update(status)
             self._start_polling()
         except Exception as exc:
             messagebox.showerror("Verbindungsfehler", f"Konnte nicht mit {port} verbinden:\n{exc}")
 
     def _disconnect(self) -> None:
+        self._set_running_ui(self.controller.running)
         if self.controller.running:
             self.controller.stop("Verbindung getrennt")
         self._poll_stop.set()
@@ -452,12 +681,14 @@ class JovyApp(tk.Tk):
         self._append_log("Verbindung getrennt.")
 
     def _set_disconnected_ui(self) -> None:
-        self.btn_connect.configure(text="Verbinden")
+        self.lbl_conn_badge.configure(text=self._t("conn_status_disconnected"), foreground="#888888")
+        if self._dlg_btn_connect is not None and self._dlg_btn_connect.winfo_exists():
+            self._dlg_btn_connect.configure(text=self._t("conn_connect"))
         self.lbl_temp.configure(text="--- °C")
-        self.lbl_lh.configure(text="L.H.: ---")
-        self.lbl_uh.configure(text="U.H.: ---")
-        self.lbl_mode.configure(text="Modus: ---")
-        self.lbl_fan.configure(text="Lüfter: ---")
+        self.lbl_lh.configure(text=f"{self._t('lh_prefix')} ---")
+        self.lbl_uh.configure(text=f"{self._t('uh_prefix')} ---")
+        self.lbl_mode.configure(text=f"{self._t('mode_prefix')} ---")
+        self.lbl_fan.configure(text=f"{self._t('fan_prefix')} ---")
 
     def _start_polling(self) -> None:
         self._poll_stop.clear()
@@ -484,14 +715,14 @@ class JovyApp(tk.Tk):
         else:
             self.lbl_temp.configure(text=f"{status.temp_c} °C", foreground="#b22222")
 
-        self.lbl_lh.configure(text=f"L.H.: {status.lh_name}")
-        self.lbl_uh.configure(text=f"U.H.: {status.uh_name}")
+        self.lbl_lh.configure(text=f"{self._t('lh_prefix')} {status.lh_name}")
+        self.lbl_uh.configure(text=f"{self._t('uh_prefix')} {status.uh_name}")
         self.lbl_mode.configure(
-            text=f"Modus: {status.mode_name}",
+            text=f"{self._t('mode_prefix')} {status.mode_name}",
             foreground="#006400" if status.machine_mode == MODE_NORMAL else "#666666",
         )
-        self.lbl_fan.configure(text=f"Lüfter: {'AN' if status.fan_on else 'AUS'}")
-        self.lbl_phase.configure(text=f"Phase: {self.controller.current_phase_name}")
+        self.lbl_fan.configure(text=f"{self._t('fan_prefix')} {self._t('fan_on') if status.fan_on else self._t('fan_off')}")
+        self.lbl_phase.configure(text=f"{self._t('phase_prefix')} {self.controller.current_phase_name}")
 
         # Update Soll / Ist / Corridor Delta display
         tgt = self.controller.current_target_c
@@ -503,33 +734,35 @@ class JovyApp(tk.Tk):
                 else float(self.var_simple_hyst.get())
             )
             in_corr = abs(delta) <= corr
-            tag = "Im Korridor" if in_corr else "AUSSERHALB!"
+            tag = self._t("in_corridor") if in_corr else self._t("out_corridor")
             self.lbl_delta.configure(
                 text=f"Soll: {tgt:.1f}°C | Ist: {status.temp_c}°C | Δ: {delta:+.1f}°C ({tag})",
                 foreground="#007700" if in_corr else "#cc3300",
             )
         else:
-            self.lbl_delta.configure(text="Soll/Ist: ---", foreground="#444444")
+            self.lbl_delta.configure(text=self._t("soll_ist_none"), foreground="#444444")
 
-        if self._plot_start_ts is None:
-            self._plot_start_ts = status.timestamp
-        elapsed = status.timestamp - self._plot_start_ts
-        self._samples.append(
-            TelemetrySample(
-                elapsed_s=elapsed,
-                temp_c=status.temp_c,
-                target_temp_c=self.controller.current_target_c,
-                lh_status=status.lh_status,
-                uh_status=status.uh_status,
-                machine_mode=status.machine_mode,
-                fan_on=status.fan_on,
-                phase_name=self.controller.current_phase_name,
+        self._set_running_ui(self.controller.running)
+        if self.controller.running:
+            if self._plot_start_ts is None:
+                self._plot_start_ts = status.timestamp
+            elapsed = status.timestamp - self._plot_start_ts
+            self._samples.append(
+                TelemetrySample(
+                    elapsed_s=elapsed,
+                    temp_c=status.temp_c,
+                    target_temp_c=self.controller.current_target_c,
+                    lh_status=status.lh_status,
+                    uh_status=status.uh_status,
+                    machine_mode=status.machine_mode,
+                    fan_on=status.fan_on,
+                    phase_name=self.controller.current_phase_name,
+                )
             )
-        )
-        # Keep memory bounded (e.g. 2 hours at 2 Hz = 14400 samples)
-        if len(self._samples) > 14400:
-            self._samples = self._samples[-14400:]
-        self._redraw_chart()
+            # Keep memory bounded (e.g. 2 hours at 2 Hz = 14400 samples)
+            if len(self._samples) > 14400:
+                self._samples = self._samples[-14400:]
+            self._redraw_chart()
 
     # ------------------------------------------------------------------
     # Actions: Simple, Curve, Manual, E-Stop
@@ -540,11 +773,18 @@ class JovyApp(tk.Tk):
         except tk.TclError:
             pass
 
+    def _set_running_ui(self, is_running: bool) -> None:
+        self.cmb_profiles.configure(state="disabled" if is_running else "readonly")
+        self.btn_c_new.configure(state="disabled" if is_running else "normal")
+        self.btn_c_open.configure(state="disabled" if is_running else "normal")
+
     def _on_emergency_stop(self) -> None:
         self.controller.stop("NOT-AUS ausgelöst!", cool_fan_if_park=True)
+        self._set_running_ui(False)
 
     def _on_stop_program(self) -> None:
         self.controller.stop("Vom Benutzer gestoppt")
+        self._set_running_ui(False)
 
     def _on_start_simple(self) -> None:
         if not self.station.is_connected or self._last_status is None:
@@ -562,6 +802,7 @@ class JovyApp(tk.Tk):
         try:
             self._reset_plot_origin()
             self.controller.start_simple(cfg, self._last_status)
+            self._set_running_ui(True)
         except Exception as exc:
             messagebox.showerror("Start fehlgeschlagen", str(exc))
 
@@ -575,10 +816,12 @@ class JovyApp(tk.Tk):
             self._active_curve.corridor_c = float(self.var_curve_corridor.get())
             self._reset_plot_origin()
             self.controller.start_curve(self._active_curve, self._last_status)
+            self._set_running_ui(True)
         except Exception as exc:
             messagebox.showerror("Start fehlgeschlagen", str(exc))
 
     def _on_manual_lh(self, lvl: int) -> None:
+        self._set_running_ui(self.controller.running)
         if self.controller.running:
             messagebox.showwarning("Programm aktiv", "Bitte zuerst das laufende Programm stoppen.")
             return
@@ -587,6 +830,7 @@ class JovyApp(tk.Tk):
         threading.Thread(target=lambda: self._run_safe(lambda: self.station.set_lh_level(lvl)), daemon=True).start()
 
     def _on_manual_uh(self, lvl: int) -> None:
+        self._set_running_ui(self.controller.running)
         if self.controller.running:
             messagebox.showwarning("Programm aktiv", "Bitte zuerst das laufende Programm stoppen.")
             return
@@ -649,14 +893,49 @@ class JovyApp(tk.Tk):
             if load_first:
                 self._on_load_preset()
 
+    def _mark_curve_dirty(self) -> None:
+        self._curve_dirty = True
+
     def _on_corridor_changed(self) -> None:
         try:
             self._active_curve.corridor_c = float(self.var_curve_corridor.get())
+            self._curve_dirty = True
             self._redraw_chart()
         except tk.TclError:
             pass
 
+    def _on_profile_selected(self, _event=None) -> None:
+        target_name = self.var_preset.get()
+        if self.controller.running:
+            self.var_preset.set(self._current_profile_selection)
+            return
+        if target_name == self._current_profile_selection:
+            return
+        if self._curve_dirty:
+            ans = messagebox.askyesnocancel(
+                self._t("unsaved_title"),
+                self._t("unsaved_msg", name=self._active_curve.name),
+            )
+            if ans is None:
+                self.var_preset.set(self._current_profile_selection)
+                return
+            if ans is True:
+                self._on_save_appdata_profile()
+                self.var_preset.set(target_name)
+        self._on_load_preset()
+
     def _on_new_curve(self) -> None:
+        if self.controller.running:
+            return
+        if self._curve_dirty:
+            ans = messagebox.askyesnocancel(
+                self._t("unsaved_title"),
+                self._t("unsaved_msg", name=self._active_curve.name),
+            )
+            if ans is None:
+                return
+            if ans is True:
+                self._on_save_appdata_profile()
         self._active_curve = CurveProfile(
             name="Neues Bauteil-Profil",
             hysteresis_c=2.0,
@@ -665,6 +944,7 @@ class JovyApp(tk.Tk):
                 CurveSegment("Preheat", duration_s=60, target_temp_c=120.0, lh_max_level=LH_REFLOW, uh_max_level=UH_OFF),
             ],
         )
+        self._curve_dirty = False
         self._refresh_curve_table()
 
     def _on_save_appdata_profile(self) -> None:
@@ -674,9 +954,11 @@ class JovyApp(tk.Tk):
             self._active_curve.corridor_c = float(self.var_curve_corridor.get())
             target_path = get_profiles_dir() / f"{_safe_filename(self._active_curve.name)}.json"
             self._active_curve.to_json_file(target_path)
+            self._curve_dirty = False
             self._refresh_saved_profiles()
             self.var_preset.set(self._active_curve.name)
-            self._append_log(f"Profil in %APPDATA% gespeichert: {target_path}")
+            self._current_profile_selection = self._active_curve.name
+            self._append_log(f"Profil gespeichert: {target_path}")
         except Exception as exc:
             messagebox.showerror("Fehler beim Speichern", str(exc))
 
@@ -715,6 +997,7 @@ class JovyApp(tk.Tk):
 
     def _on_add_segment(self) -> None:
         self._active_curve.segments.append(self._read_segment_inputs())
+        self._curve_dirty = True
         self._refresh_curve_table()
 
     def _on_update_segment(self) -> None:
@@ -723,6 +1006,7 @@ class JovyApp(tk.Tk):
             return
         idx = int(sel[0])
         self._active_curve.segments[idx] = self._read_segment_inputs()
+        self._curve_dirty = True
         self._refresh_curve_table()
         self.tree_curve.selection_set(str(idx))
 
@@ -732,6 +1016,7 @@ class JovyApp(tk.Tk):
             return
         idx = int(sel[0])
         del self._active_curve.segments[idx]
+        self._curve_dirty = True
         self._refresh_curve_table()
 
     def _on_move_segment(self, delta: int) -> None:
@@ -743,6 +1028,7 @@ class JovyApp(tk.Tk):
         if 0 <= new_idx < len(self._active_curve.segments):
             segs = self._active_curve.segments
             segs[idx], segs[new_idx] = segs[new_idx], segs[idx]
+            self._curve_dirty = True
             self._refresh_curve_table()
             self.tree_curve.selection_set(str(new_idx))
 
@@ -752,6 +1038,8 @@ class JovyApp(tk.Tk):
             if pname == name:
                 try:
                     self._active_curve = CurveProfile.from_json_file(ppath)
+                    self._curve_dirty = False
+                    self._current_profile_selection = name
                     self._refresh_curve_table()
                     self._append_log(f"Profil geladen: {name}")
                     return
@@ -766,10 +1054,14 @@ class JovyApp(tk.Tk):
                 corridor_c=src.corridor_c,
                 segments=[CurveSegment(**vars(s)) for s in src.segments],
             )
+            self._curve_dirty = False
+            self._current_profile_selection = name
             self._refresh_curve_table()
             self._append_log(f"Vorlage geladen: {name}")
 
     def _on_open_curve_json(self) -> None:
+        if self.controller.running:
+            return
         path = filedialog.askopenfilename(
             initialdir=str(get_profiles_dir()),
             filetypes=[("JSON Profile", "*.json"), ("Alle Dateien", "*.*")],
@@ -778,6 +1070,7 @@ class JovyApp(tk.Tk):
             return
         try:
             self._active_curve = CurveProfile.from_json_file(path)
+            self._curve_dirty = False
             self._refresh_curve_table()
             self._append_log(f"Profil geladen: {path}")
         except Exception as exc:
@@ -797,6 +1090,7 @@ class JovyApp(tk.Tk):
             self._active_curve.hysteresis_c = float(self.var_curve_hyst.get())
             self._active_curve.corridor_c = float(self.var_curve_corridor.get())
             self._active_curve.to_json_file(path)
+            self._curve_dirty = False
             self._refresh_saved_profiles()
             self._append_log(f"Profil gespeichert: {path}")
         except Exception as exc:
@@ -883,16 +1177,14 @@ class JovyApp(tk.Tk):
         # Axes border
         c.create_rectangle(pad_l, pad_t, pad_l + pw, pad_t + ph, outline="#888888")
 
+        is_curve_editor_modeling = (not self.controller.running) and (
+            self.notebook.index(self.notebook.select()) == 1
+        )
+
         # Preview planned curve & corridor when Curve Editor tab is active or curve is running
-        if (self.controller.running and self.controller.mode == "CURVE") or (
-            not self.controller.running and self.notebook.index(self.notebook.select()) == 1
-        ):
+        if (self.controller.running and self.controller.mode == "CURVE") or is_curve_editor_modeling:
             if self._active_curve.segments:
-                start_t = (
-                    float(self._last_status.temp_c)
-                    if (self._last_status and self._last_status.temp_c is not None and not self.controller.running)
-                    else self.controller._initial_temp_c
-                )
+                start_t = 25.0 if is_curve_editor_modeling else self.controller._initial_temp_c
                 corr = max(0.0, self._active_curve.corridor_c)
                 pts: list[float] = [tx(0.0), ty(start_t)]
                 upper_pts: list[float] = [tx(0.0), ty(start_t + corr)]
@@ -916,7 +1208,10 @@ class JovyApp(tk.Tk):
                         c.create_line(*lower_line, fill="#90caf9", width=1, dash=(2, 3))
                     c.create_line(*pts, fill="#1f77b4", width=2, dash=(5, 4))
 
-        # Recorded target line & corridor (for simple mode)
+        if is_curve_editor_modeling:
+            return
+
+        # Recorded target line & corridor (for simple mode / active runs)
         target_pts: list[float] = []
         upper_simple: list[float] = []
         lower_simple_rev: list[float] = []
@@ -939,6 +1234,7 @@ class JovyApp(tk.Tk):
             c.create_line(*actual_pts, fill="#d62728", width=2.5)
 
     def _on_close(self) -> None:
+        self._set_running_ui(self.controller.running)
         if self.controller.running:
             if not messagebox.askyesno("Beenden?", "Es läuft noch ein Heizprogramm. Heizer ausschalten und beenden?"):
                 return
