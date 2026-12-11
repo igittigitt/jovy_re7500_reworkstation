@@ -6,11 +6,13 @@ import csv
 import datetime as dt
 import os
 import queue
+import sys
 import threading
 import time
 import tkinter as tk
+from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Optional
+from typing import Callable, Optional
 
 from jovy_controller import (
     CurveProfile,
@@ -26,6 +28,7 @@ from jovy_controller import (
     list_saved_profiles,
 )
 from jovy_i18n import TRANSLATIONS, load_settings, save_settings
+from version import __version__
 from jovy_protocol import (
     LH_FAST_REFLOW,
     LH_NAMES,
@@ -48,18 +51,31 @@ LH_LABEL_TO_ID = {v: k for k, v in LH_NAMES.items()}
 UH_LABEL_TO_ID = {v: k for k, v in UH_NAMES.items()}
 
 
+def _get_asset_path(filename: str) -> Path:
+    """Return path to a bundled asset, supporting both source and PyInstaller."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS) / "assets" / filename  # type: ignore[attr-defined]
+    return Path(__file__).resolve().parent / "assets" / filename
+
+
 class JovyApp(tk.Tk):
     """Main application window."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.title("Jovy RE-7500 Control & Profiler")
+        self.title(f"Jovy RE-7500 Control & Profiler v{__version__}")
         self.geometry("1220x780")
         self.minsize(1020, 680)
 
         self._ui_queue: queue.Queue[tuple] = queue.Queue()
         self.station = JovyStation(log_cb=self.log_threadsafe)
-        self.controller = ProgramController(self.station, log_cb=self.log_threadsafe)
+        self.controller = ProgramController(
+            self.station,
+            log_cb=self.log_threadsafe,
+            pickup_cb=self._pickup_cb_threadsafe,
+            pickup_close_cb=self._pickup_close_cb_threadsafe,
+            tc_plaus_cb=self._tc_plaus_cb_threadsafe,
+        )
 
         self._poll_thread: Optional[threading.Thread] = None
         self._poll_stop = threading.Event()
@@ -74,6 +90,8 @@ class JovyApp(tk.Tk):
         self.var_lang = tk.StringVar(value=self._lang)
         self._selected_port: Optional[str] = None
         self._conn_dialog: Optional[tk.Toplevel] = None
+        self._pickup_dialog: Optional[tk.Toplevel] = None
+        self._plaus_dialog: Optional[tk.Toplevel] = None
         self._dlg_cmb_port: Optional[ttk.Combobox] = None
         self._dlg_btn_connect: Optional[ttk.Button] = None
 
@@ -100,6 +118,15 @@ class JovyApp(tk.Tk):
     # ------------------------------------------------------------------
     def log_threadsafe(self, msg: str) -> None:
         self._ui_queue.put(("log", msg))
+
+    def _pickup_cb_threadsafe(self, hold_temp_c: float, max_hold_s: int) -> None:
+        self._ui_queue.put(("pickup_prompt", hold_temp_c, max_hold_s))
+
+    def _pickup_close_cb_threadsafe(self) -> None:
+        self._ui_queue.put(("pickup_close",))
+
+    def _tc_plaus_cb_threadsafe(self, kind: str, temp_c: float, rise_c: float, elapsed_s: int) -> None:
+        self._ui_queue.put(("tc_plaus", kind, temp_c, rise_c, elapsed_s))
 
     def _append_log(self, msg: str) -> None:
         ts = dt.datetime.now().strftime("%H:%M:%S")
@@ -132,6 +159,12 @@ class JovyApp(tk.Tk):
                         self._connect_port(port)
                     else:
                         self._append_log("Keine Jovy RE-7500 automatisch gefunden. Bitte Port manuell wählen.")
+                elif kind == "pickup_prompt":
+                    self._show_pickup_check_dialog(float(item[1]), int(item[2]))
+                elif kind == "pickup_close":
+                    self._close_pickup_check_dialog()
+                elif kind == "tc_plaus":
+                    self._show_tc_plausibility_dialog(str(item[1]), float(item[2]), float(item[3]), int(item[4]))
         except queue.Empty:
             pass
         self.after(100, self._process_ui_queue)
@@ -223,6 +256,180 @@ class JovyApp(tk.Tk):
         self._refresh_ports()
         if self._selected_port:
             self._select_port_in_combo(self._selected_port)
+
+    def _show_tc_guide_dialog(self, on_confirm: Optional[Callable[[], None]] = None) -> None:
+        """Show dialog illustrating correct thermocouple (T/C) positioning."""
+        dlg = tk.Toplevel(self)
+        dlg.title(self._t("tc_guide_title"))
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        dlg.grab_set()
+
+        frame = ttk.Frame(dlg, padding=14)
+        frame.pack(fill="both", expand=True)
+
+        ttk.Label(
+            frame,
+            text=self._t("tc_guide_text"),
+            justify="left",
+            font=("Segoe UI", 10),
+        ).pack(anchor="w", pady=(0, 10))
+
+        img_path = _get_asset_path("tc_positioning.png")
+        if img_path.exists():
+            img = tk.PhotoImage(file=str(img_path))
+            dlg._tc_img = img  # type: ignore[attr-defined]
+            ttk.Label(frame, image=img, relief="solid", borderwidth=1).pack(pady=(0, 12))
+
+        def _confirm() -> None:
+            dlg.destroy()
+            if on_confirm is not None:
+                on_confirm()
+
+        btn_ok = ttk.Button(frame, text="OK", width=14, command=_confirm)
+        btn_ok.pack(pady=(2, 0))
+        btn_ok.focus_set()
+
+        dlg.bind("<Return>", lambda _e: _confirm())
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+
+        dlg.update_idletasks()
+        px = self.winfo_rootx() + (self.winfo_width() - dlg.winfo_width()) // 2
+        py = self.winfo_rooty() + (self.winfo_height() - dlg.winfo_height()) // 2
+        dlg.geometry(f"+{max(0, px)}+{max(0, py)}")
+
+    def _close_tc_plausibility_dialog(self) -> None:
+        if self._plaus_dialog is not None and self._plaus_dialog.winfo_exists():
+            self._plaus_dialog.destroy()
+        self._plaus_dialog = None
+
+    def _show_tc_plausibility_dialog(self, kind: str, temp_c: float, rise_c: float, elapsed_s: int) -> None:
+        """Show warning or abort dialog when T/C temperature fails to rise during heating."""
+        self._close_tc_plausibility_dialog()
+        is_abort = kind == "abort"
+        if is_abort:
+            self._set_running_ui(False)
+
+        dlg = tk.Toplevel(self)
+        dlg.title(self._t("plaus_abort_title" if is_abort else "plaus_warn_title"))
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        dlg.grab_set()
+        self._plaus_dialog = dlg
+
+        frame = ttk.Frame(dlg, padding=14)
+        frame.pack(fill="both", expand=True)
+
+        ttk.Label(
+            frame,
+            text=self._t("plaus_abort_text" if is_abort else "plaus_warn_text", temp=temp_c, rise=rise_c, sec=elapsed_s),
+            justify="left",
+            font=("Segoe UI", 10),
+            foreground="#b71c1c" if is_abort else "#e65100",
+        ).pack(anchor="w", pady=(0, 14))
+
+        btn_row = ttk.Frame(frame)
+        btn_row.pack(fill="x")
+
+        if is_abort:
+            btn_ok = ttk.Button(btn_row, text=self._t("plaus_btn_ok"), width=14, command=self._close_tc_plausibility_dialog)
+            btn_ok.pack(side="right")
+            btn_ok.focus_set()
+        else:
+            def _on_ignore() -> None:
+                self.controller.ignore_tc_plausibility_warning()
+                self._close_tc_plausibility_dialog()
+
+            def _on_abort() -> None:
+                self.controller.stop("Vom Benutzer nach Plausibilitätswarnung abgebrochen", cool_fan_if_park=True)
+                self._set_running_ui(False)
+                self._close_tc_plausibility_dialog()
+
+            ttk.Button(btn_row, text=self._t("plaus_btn_ignore"), command=_on_ignore).pack(side="left", padx=(0, 8))
+            ttk.Button(btn_row, text=self._t("plaus_btn_stop"), command=_on_abort).pack(side="left")
+            btn_ok = ttk.Button(btn_row, text=self._t("plaus_btn_ok"), width=10, command=self._close_tc_plausibility_dialog)
+            btn_ok.pack(side="right")
+            btn_ok.focus_set()
+
+        dlg.bind("<Escape>", lambda _e: self._close_tc_plausibility_dialog())
+        dlg.update_idletasks()
+        px = self.winfo_rootx() + (self.winfo_width() - dlg.winfo_width()) // 2
+        py = self.winfo_rooty() + (self.winfo_height() - dlg.winfo_height()) // 2
+        dlg.geometry(f"+{max(0, px)}+{max(0, py)}")
+
+    def _close_pickup_check_dialog(self) -> None:
+        if self._pickup_dialog is not None and self._pickup_dialog.winfo_exists():
+            self._pickup_dialog.destroy()
+        self._pickup_dialog = None
+
+    def _show_pickup_check_dialog(self, hold_temp_c: float, max_hold_s: int) -> None:
+        """Show chip float-test dialog with live countdown, Restart, and OK buttons."""
+        self._close_pickup_check_dialog()
+        dlg = tk.Toplevel(self)
+        dlg.title(self._t("pickup_dlg_title"))
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.protocol("WM_DELETE_WINDOW", lambda: None)
+        self._pickup_dialog = dlg
+
+        frame = ttk.Frame(dlg, padding=14)
+        frame.pack(fill="both", expand=True)
+
+        ttk.Label(
+            frame,
+            text=self._t("pickup_dlg_text", temp=hold_temp_c),
+            justify="left",
+            font=("Segoe UI", 10),
+        ).pack(anchor="w", pady=(0, 10))
+
+        img_path = _get_asset_path("chip_nudge_test.png")
+        if img_path.exists():
+            img = tk.PhotoImage(file=str(img_path))
+            dlg._nudge_img = img  # type: ignore[attr-defined]
+            ttk.Label(frame, image=img, relief="solid", borderwidth=1).pack(pady=(0, 10))
+
+        lbl_timer = ttk.Label(
+            frame,
+            text=self._t("pickup_dlg_timer", sec=max_hold_s),
+            font=("Segoe UI", 12, "bold"),
+            foreground="#1b5e20",
+        )
+        lbl_timer.pack(pady=(0, 12))
+
+        btn_row = ttk.Frame(frame)
+        btn_row.pack(fill="x")
+
+        def _on_restart() -> None:
+            new_sec = self.controller.restart_pickup_hold()
+            lbl_timer.configure(text=self._t("pickup_dlg_timer", sec=new_sec), foreground="#1b5e20")
+
+        def _on_ok() -> None:
+            self.controller.confirm_pickup()
+            self._close_pickup_check_dialog()
+
+        ttk.Button(btn_row, text=self._t("pickup_btn_restart"), command=_on_restart).pack(side="left", padx=(0, 8))
+        btn_ok = ttk.Button(btn_row, text=self._t("pickup_btn_ok"), command=_on_ok)
+        btn_ok.pack(side="right")
+        btn_ok.focus_set()
+
+        def _tick_timer() -> None:
+            if not dlg.winfo_exists():
+                return
+            rem = self.controller.pickup_remaining_s()
+            if rem is None:
+                self._close_pickup_check_dialog()
+                return
+            color = "#c62828" if rem <= 5 else "#1b5e20"
+            lbl_timer.configure(text=self._t("pickup_dlg_timer", sec=rem), foreground=color)
+            dlg.after(250, _tick_timer)
+
+        dlg.after(250, _tick_timer)
+
+        dlg.update_idletasks()
+        px = self.winfo_rootx() + (self.winfo_width() - dlg.winfo_width()) // 2
+        py = self.winfo_rooty() + (self.winfo_height() - dlg.winfo_height()) // 2
+        dlg.geometry(f"+{max(0, px)}+{max(0, py)}")
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -434,10 +641,46 @@ class JovyApp(tk.Tk):
         sb_corr.pack(side="left", padx=4)
         sb_corr.bind("<FocusOut>", lambda _e: self._on_corridor_changed())
 
+        pickup_row = ttk.Frame(self.tab_curve)
+        pickup_row.pack(fill="x", pady=(0, 6))
+        self.var_pickup_enabled = tk.BooleanVar(value=False)
+        self.chk_pickup = ttk.Checkbutton(
+            pickup_row,
+            text=self._t("pickup_chk"),
+            variable=self.var_pickup_enabled,
+            command=self._on_pickup_changed,
+        )
+        self.chk_pickup.pack(side="left")
+        self.var_pickup_start = tk.IntVar(value=0)
+        self.sb_pickup_start = ttk.Spinbox(
+            pickup_row, from_=0, to=3600, increment=5, textvariable=self.var_pickup_start, width=5, command=self._on_pickup_changed
+        )
+        self.sb_pickup_start.pack(side="left", padx=(4, 4))
+        self.sb_pickup_start.bind("<FocusOut>", lambda _e: self._on_pickup_changed())
+        self.sb_pickup_start.bind("<KeyRelease>", lambda _e: self._on_pickup_changed())
+        self.lbl_pickup_to = ttk.Label(pickup_row, text=self._t("pickup_to"))
+        self.lbl_pickup_to.pack(side="left")
+        self.var_pickup_end = tk.IntVar(value=0)
+        self.sb_pickup_end = ttk.Spinbox(
+            pickup_row, from_=0, to=3600, increment=5, textvariable=self.var_pickup_end, width=5, command=self._on_pickup_changed
+        )
+        self.sb_pickup_end.pack(side="left", padx=(4, 10))
+        self.sb_pickup_end.bind("<FocusOut>", lambda _e: self._on_pickup_changed())
+        self.sb_pickup_end.bind("<KeyRelease>", lambda _e: self._on_pickup_changed())
+        self.lbl_pickup_max = ttk.Label(pickup_row, text=self._t("pickup_max_lbl"))
+        self.lbl_pickup_max.pack(side="left")
+        self.var_pickup_max = tk.IntVar(value=30)
+        self.sb_pickup_max = ttk.Spinbox(
+            pickup_row, from_=5, to=300, increment=5, textvariable=self.var_pickup_max, width=5, command=self._on_pickup_changed
+        )
+        self.sb_pickup_max.pack(side="left", padx=(4, 0))
+        self.sb_pickup_max.bind("<FocusOut>", lambda _e: self._on_pickup_changed())
+        self.sb_pickup_max.bind("<KeyRelease>", lambda _e: self._on_pickup_changed())
+
         # Segment table
         cols = ("name", "dur", "temp", "lh", "uh", "fan")
         self.tree_curve = ttk.Treeview(self.tab_curve, columns=cols, show="headings", height=7)
-        self.tree_curve.column("name", width=130)
+        self.tree_curve.column("name", width=220, minwidth=160)
         self.tree_curve.column("dur", width=55, anchor="center")
         self.tree_curve.column("temp", width=55, anchor="center")
         self.tree_curve.column("lh", width=75, anchor="center")
@@ -450,7 +693,7 @@ class JovyApp(tk.Tk):
         self.ed_frame = ttk.LabelFrame(self.tab_curve, text=self._t("seg_edit_title"), padding=6)
         self.ed_frame.pack(fill="x", pady=(0, 6))
 
-        self.var_seg_name = tk.StringVar(value="Segment")
+        self.var_seg_name = tk.StringVar(value="Phase")
         self.var_seg_dur = tk.IntVar(value=60)
         self.var_seg_temp = tk.DoubleVar(value=150.0)
         self.var_seg_lh = tk.StringVar(value="REFLOW")
@@ -528,7 +771,7 @@ class JovyApp(tk.Tk):
         sb.bind("<FocusOut>", lambda _e: self._on_safety_changed())
 
     def _apply_language(self) -> None:
-        self.title(self._t("app_title"))
+        self.title(f"{self._t('app_title')} v{__version__}")
         self.stat_frame.configure(text=self._t("live_status"))
         self.btn_estop.configure(text=self._t("estop"))
         self.plot_frame.configure(text=self._t("plot_title"))
@@ -565,6 +808,9 @@ class JovyApp(tk.Tk):
         self.btn_c_dir.configure(text=self._t("btn_folder"))
         self.lbl_c_hyst.configure(text=self._t("curve_hyst_lbl"))
         self.lbl_c_corr.configure(text=self._t("curve_corr_lbl"))
+        self.chk_pickup.configure(text=self._t("pickup_chk"))
+        self.lbl_pickup_to.configure(text=self._t("pickup_to"))
+        self.lbl_pickup_max.configure(text=self._t("pickup_max_lbl"))
 
         self.tree_curve.heading("name", text=self._t("col_seg"))
         self.tree_curve.heading("dur", text=self._t("col_dur"))
@@ -799,26 +1045,38 @@ class JovyApp(tk.Tk):
             hysteresis_c=float(self.var_simple_hyst.get()),
             cooldown_fan=bool(self.var_simple_cool.get()),
         )
-        try:
-            self._reset_plot_origin()
-            self.controller.start_simple(cfg, self._last_status)
-            self._set_running_ui(True)
-        except Exception as exc:
-            messagebox.showerror("Start fehlgeschlagen", str(exc))
+        def _do_start() -> None:
+            if not self.station.is_connected or self._last_status is None:
+                return
+            try:
+                self._reset_plot_origin()
+                self.controller.start_simple(cfg, self._last_status)
+                self._set_running_ui(True)
+            except Exception as exc:
+                messagebox.showerror("Start fehlgeschlagen", str(exc))
+
+        self._show_tc_guide_dialog(on_confirm=_do_start)
 
     def _on_start_curve(self) -> None:
         if not self.station.is_connected or self._last_status is None:
             messagebox.showinfo("Nicht verbunden", "Bitte zuerst mit der Jovy RE-7500 verbinden.")
             return
-        try:
-            self._active_curve.name = self.var_curve_name.get().strip() or "Unbenannt"
-            self._active_curve.hysteresis_c = float(self.var_curve_hyst.get())
-            self._active_curve.corridor_c = float(self.var_curve_corridor.get())
-            self._reset_plot_origin()
-            self.controller.start_curve(self._active_curve, self._last_status)
-            self._set_running_ui(True)
-        except Exception as exc:
-            messagebox.showerror("Start fehlgeschlagen", str(exc))
+        if not self._active_curve.segments:
+            messagebox.showerror("Start fehlgeschlagen", "Das Kurvenprofil enthält keine Phasen.")
+            return
+
+        def _do_start() -> None:
+            if not self.station.is_connected or self._last_status is None:
+                return
+            try:
+                self._sync_curve_params_from_ui()
+                self._reset_plot_origin()
+                self.controller.start_curve(self._active_curve, self._last_status)
+                self._set_running_ui(True)
+            except Exception as exc:
+                messagebox.showerror("Start fehlgeschlagen", str(exc))
+
+        self._show_tc_guide_dialog(on_confirm=_do_start)
 
     def _on_manual_lh(self, lvl: int) -> None:
         self._set_running_ui(self.controller.running)
@@ -881,6 +1139,18 @@ class JovyApp(tk.Tk):
         self.var_curve_name.set(self._active_curve.name)
         self.var_curve_hyst.set(self._active_curve.hysteresis_c)
         self.var_curve_corridor.set(self._active_curve.corridor_c)
+        has_pickup = (
+            self._active_curve.pickup_start_s is not None
+            and self._active_curve.pickup_end_s is not None
+        )
+        self.var_pickup_enabled.set(has_pickup)
+        self.var_pickup_start.set(self._active_curve.pickup_start_s or 0)
+        self.var_pickup_end.set(self._active_curve.pickup_end_s or 0)
+        self.var_pickup_max.set(self._active_curve.pickup_max_hold_s)
+        state = "normal" if has_pickup else "disabled"
+        self.sb_pickup_start.configure(state=state)
+        self.sb_pickup_end.configure(state=state)
+        self.sb_pickup_max.configure(state=state)
         self._redraw_chart()
 
     def _refresh_saved_profiles(self, load_first: bool = False) -> None:
@@ -903,6 +1173,37 @@ class JovyApp(tk.Tk):
             self._redraw_chart()
         except tk.TclError:
             pass
+
+    def _on_pickup_changed(self) -> None:
+        enabled = self.var_pickup_enabled.get()
+        state = "normal" if enabled else "disabled"
+        self.sb_pickup_start.configure(state=state)
+        self.sb_pickup_end.configure(state=state)
+        self.sb_pickup_max.configure(state=state)
+        if not enabled:
+            self._active_curve.pickup_start_s = None
+            self._active_curve.pickup_end_s = None
+        else:
+            try:
+                self._active_curve.pickup_start_s = int(self.var_pickup_start.get())
+                self._active_curve.pickup_end_s = int(self.var_pickup_end.get())
+                self._active_curve.pickup_max_hold_s = max(5, int(self.var_pickup_max.get()))
+            except tk.TclError:
+                return
+        self._curve_dirty = True
+        self._redraw_chart()
+
+    def _sync_curve_params_from_ui(self) -> None:
+        self._active_curve.name = self.var_curve_name.get().strip() or "Unbenannt"
+        self._active_curve.hysteresis_c = float(self.var_curve_hyst.get())
+        self._active_curve.corridor_c = float(self.var_curve_corridor.get())
+        if self.var_pickup_enabled.get():
+            self._active_curve.pickup_start_s = int(self.var_pickup_start.get())
+            self._active_curve.pickup_end_s = int(self.var_pickup_end.get())
+            self._active_curve.pickup_max_hold_s = max(5, int(self.var_pickup_max.get()))
+        else:
+            self._active_curve.pickup_start_s = None
+            self._active_curve.pickup_end_s = None
 
     def _on_profile_selected(self, _event=None) -> None:
         target_name = self.var_preset.get()
@@ -949,9 +1250,7 @@ class JovyApp(tk.Tk):
 
     def _on_save_appdata_profile(self) -> None:
         try:
-            self._active_curve.name = self.var_curve_name.get().strip() or "Unbenannt"
-            self._active_curve.hysteresis_c = float(self.var_curve_hyst.get())
-            self._active_curve.corridor_c = float(self.var_curve_corridor.get())
+            self._sync_curve_params_from_ui()
             target_path = get_profiles_dir() / f"{_safe_filename(self._active_curve.name)}.json"
             self._active_curve.to_json_file(target_path)
             self._curve_dirty = False
@@ -987,7 +1286,7 @@ class JovyApp(tk.Tk):
         lh = LH_OFF if fan_on else LH_LABEL_TO_ID[self.var_seg_lh.get()]
         uh = UH_OFF if fan_on else UH_LABEL_TO_ID[self.var_seg_uh.get()]
         return CurveSegment(
-            name=self.var_seg_name.get().strip() or "Segment",
+            name=self.var_seg_name.get().strip() or "Phase",
             duration_s=max(5, int(self.var_seg_dur.get())),
             target_temp_c=float(self.var_seg_temp.get()),
             lh_max_level=lh,
@@ -1052,6 +1351,9 @@ class JovyApp(tk.Tk):
                 name=src.name,
                 hysteresis_c=src.hysteresis_c,
                 corridor_c=src.corridor_c,
+                pickup_start_s=src.pickup_start_s,
+                pickup_end_s=src.pickup_end_s,
+                pickup_max_hold_s=src.pickup_max_hold_s,
                 segments=[CurveSegment(**vars(s)) for s in src.segments],
             )
             self._curve_dirty = False
@@ -1086,9 +1388,7 @@ class JovyApp(tk.Tk):
         if not path:
             return
         try:
-            self._active_curve.name = self.var_curve_name.get().strip() or "Unbenannt"
-            self._active_curve.hysteresis_c = float(self.var_curve_hyst.get())
-            self._active_curve.corridor_c = float(self.var_curve_corridor.get())
+            self._sync_curve_params_from_ui()
             self._active_curve.to_json_file(path)
             self._curve_dirty = False
             self._refresh_saved_profiles()
@@ -1162,6 +1462,54 @@ class JovyApp(tk.Tk):
             clamped = max(0.0, min(max_temp, temp_val))
             return pad_t + ph - (clamped / max_temp) * ph
 
+        is_curve_editor_modeling = (not self.controller.running) and (
+            self.notebook.index(self.notebook.select()) == 1
+        )
+        show_curve_overlay = (self.controller.running and self.controller.mode == "CURVE") or is_curve_editor_modeling
+
+        active_idx = -1
+        if self.controller.running and self.controller.mode == "CURVE" and self._active_curve.segments:
+            if self.controller._pickup_hold_active and self._active_curve.pickup_start_s is not None:
+                elapsed_for_phase = float(self._active_curve.pickup_start_s)
+            else:
+                elapsed_for_phase = max(0.0, time.time() - self.controller.start_time)
+            _, active_idx, _, _ = self._active_curve.setpoint_at(
+                elapsed_for_phase, self.controller._initial_temp_c
+            )
+
+        # Background highlights (active phase first, then pickup corridor)
+        if show_curve_overlay and self._active_curve.segments and active_idx >= 0:
+            acc_t = 0.0
+            for idx, seg in enumerate(self._active_curve.segments):
+                dur = max(1, seg.duration_s)
+                if idx == active_idx:
+                    x1 = max(float(pad_l), min(float(pad_l + pw), tx(acc_t)))
+                    x2 = max(float(pad_l), min(float(pad_l + pw), tx(acc_t + dur)))
+                    if x2 > x1:
+                        c.create_rectangle(x1, pad_t, x2, pad_t + ph, fill="#fff8e1", outline="")
+                    break
+                acc_t += dur
+
+        if show_curve_overlay:
+            p_start = self._active_curve.pickup_start_s
+            p_end = self._active_curve.pickup_end_s
+            if p_start is not None and p_end is not None and p_end > p_start:
+                x1 = max(float(pad_l), min(float(pad_l + pw), tx(float(p_start))))
+                x2 = max(float(pad_l), min(float(pad_l + pw), tx(float(p_end))))
+                if x2 > x1:
+                    c.create_rectangle(x1, pad_t, x2, pad_t + ph, fill="#e8f5e9", outline="")
+                    c.create_line(x1, pad_t, x1, pad_t + ph, fill="#2e7d32", width=1.5, dash=(4, 3))
+                    c.create_line(x2, pad_t, x2, pad_t + ph, fill="#2e7d32", width=1.5, dash=(4, 3))
+                    c.create_text(
+                        (x1 + x2) / 2.0,
+                        pad_t + ph - 6,
+                        text=f"{self._t('pickup_band_lbl')}\n({p_start}–{p_end}s)",
+                        anchor="s",
+                        justify="center",
+                        font=("Segoe UI", 8, "bold"),
+                        fill="#1b5e20",
+                    )
+
         # Grid lines
         for temp_tick in range(0, 301, 50):
             y = ty(temp_tick)
@@ -1174,15 +1522,35 @@ class JovyApp(tk.Tk):
             c.create_line(x, pad_t, x, pad_t + ph, fill="#e6e6e6")
             c.create_text(x, pad_t + ph + 12, text=f"{t_tick}s", anchor="n", font=("Segoe UI", 8), fill="#555555")
 
+        # Phase divider lines & top titles
+        if show_curve_overlay and self._active_curve.segments:
+            acc_t = 0.0
+            for idx, seg in enumerate(self._active_curve.segments):
+                dur = max(1, seg.duration_s)
+                x1 = max(float(pad_l), min(float(pad_l + pw), tx(acc_t)))
+                x2 = max(float(pad_l), min(float(pad_l + pw), tx(acc_t + dur)))
+                if x2 > float(pad_l) and x2 < float(pad_l + pw):
+                    c.create_line(x2, pad_t, x2, pad_t + ph, fill="#9e9e9e", width=1, dash=(3, 4))
+                span_px = x2 - x1
+                if span_px >= 24:
+                    max_chars = max(3, int((span_px - 6) / 6))
+                    label = seg.name if len(seg.name) <= max_chars else seg.name[: max_chars - 1] + "…"
+                    is_active = idx == active_idx
+                    c.create_text(
+                        (x1 + x2) / 2.0,
+                        pad_t + 4,
+                        text=label,
+                        anchor="n",
+                        font=("Segoe UI", 8, "bold" if is_active else "normal"),
+                        fill="#e65100" if is_active else "#555555",
+                    )
+                acc_t += dur
+
         # Axes border
         c.create_rectangle(pad_l, pad_t, pad_l + pw, pad_t + ph, outline="#888888")
 
-        is_curve_editor_modeling = (not self.controller.running) and (
-            self.notebook.index(self.notebook.select()) == 1
-        )
-
         # Preview planned curve & corridor when Curve Editor tab is active or curve is running
-        if (self.controller.running and self.controller.mode == "CURVE") or is_curve_editor_modeling:
+        if show_curve_overlay:
             if self._active_curve.segments:
                 start_t = 25.0 if is_curve_editor_modeling else self.controller._initial_temp_c
                 corr = max(0.0, self._active_curve.corridor_c)

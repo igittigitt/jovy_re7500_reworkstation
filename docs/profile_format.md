@@ -19,6 +19,9 @@ Dieses Dokument beschreibt das JSON-Dateiformat für Löt- und Entlötprofile vo
   "name": "Bauteilname / Lottyp",
   "hysteresis_c": 2.0,
   "corridor_c": 5.0,
+  "pickup_start_s": 240,
+  "pickup_end_s": 255,
+  "pickup_max_hold_s": 30,
   "segments": [
     {
       "name": "Preheat (Rampe)",
@@ -39,6 +42,9 @@ Dieses Dokument beschreibt das JSON-Dateiformat für Löt- und Entlötprofile vo
 | `name` | `string` | `"Unbenannt"` | Anzeigename des Profils im Dropdown und Kurven-Editor. |
 | `hysteresis_c` | `number` | `2.0` | Regel-Hysterese in °C für die Zweipunkt-Regelung (Heizer aus bei `Ist >= Soll`, wieder an bei `Ist <= Soll - hysteresis_c`). |
 | `corridor_c` | `number` | `5.0` | Toleranz-Korridor (`±°C`) um die Soll-Kurve für die Live-Abweichungsanzeige im Graphen. |
+| `pickup_start_s` | `integer \| null` | `null` | Optionaler frühester Zeitpunkt (in Sekunden ab Profilstart) zum Abheben des Chips (als grüner Korridor im Graphen markiert). |
+| `pickup_end_s` | `integer \| null` | `null` | Optionaler spätester Zeitpunkt (in Sekunden ab Profilstart) zum Abheben des Chips. |
+| `pickup_max_hold_s` | `integer` | `30` | Maximale Haltezeit (in Sekunden) beim Schwimm-Test-Dialog, bevor automatisch die Abkühlphase startet (kann im Dialog per „Restart“ zurückgesetzt werden). |
 | `segments` | `array` | `[]` | Geordnete Liste von `CurveSegment`-Objekten (mindestens 1 Segment). |
 
 ### Segment-Felder (`CurveSegment`)

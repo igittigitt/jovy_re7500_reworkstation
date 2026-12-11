@@ -78,13 +78,13 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_folder": "Ordner",
         "curve_hyst_lbl": "Hysterese (°C):",
         "curve_corr_lbl": "Toleranz-Korridor (±°C):",
-        "col_seg": "Segment",
+        "col_seg": "Phase",
         "col_dur": "Dauer(s)",
         "col_temp": "Ziel(°C)",
         "col_lh": "L.H.",
         "col_uh": "U.H.",
         "col_fan": "Lüfter",
-        "seg_edit_title": "Segment bearbeiten",
+        "seg_edit_title": "Phase bearbeiten",
         "seg_name": "Name:",
         "seg_dur": "Dauer (s):",
         "seg_temp": "Ziel (°C):",
@@ -106,6 +106,41 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "in_corridor": "Im Korridor",
         "out_corridor": "AUSSERHALB!",
         "soll_ist_none": "Soll/Ist: ---",
+        "tc_guide_title": "Thermoelement (T/C) richtig anlegen",
+        "tc_guide_text": (
+            "Bitte das Thermoelement (T/C) vor dem Start wie abgebildet positionieren:\n"
+            "• Gebogenes Ende flach auf die Leiterplatte (PCB) legen (min. 3 mm Kontakt)\n"
+            "• 1–2 mm Abstand direkt neben dem Bauteil (BGA/IC)"
+        ),
+        "pickup_chk": "Abhebe-Korridor (s):",
+        "pickup_to": "bis",
+        "pickup_max_lbl": "Max. Halten (s):",
+        "pickup_band_lbl": "Chip abheben",
+        "pickup_dlg_title": "Chip prüfen (Schwimm-Test)",
+        "pickup_dlg_text": (
+            "Abhebe-Korridor erreicht ({temp:.0f} °C) – Temperatur wird gehalten.\n"
+            "Bitte mit einer Pinzette leicht prüfen, ob der Chip frei „schwimmt“.\n"
+            "Erst auf OK klicken, wenn der Chip abgenommen werden kann (startet Abkühlphase)."
+        ),
+        "pickup_dlg_timer": "Restzeit bis automatischer Abkühlung: {sec} s",
+        "pickup_btn_restart": "Restart (Timer neu starten)",
+        "pickup_btn_ok": "OK (Chip abheben & Abkühlen)",
+        "plaus_warn_title": "Warnung: Thermoelement prüfen",
+        "plaus_warn_text": (
+            "Die Temperatur am Thermoelement steigt trotz eingeschalteter Heizung kaum an\n"
+            "(nach {sec} s Heizen nur +{rise:.1f} °C, aktuell {temp:.0f} °C).\n\n"
+            "Bitte prüfen, ob das Thermoelement korrekt auf dem PCB anliegt!\n"
+            "Ohne Reaktion wird das Programm nach kurzer Zeit automatisch abgebrochen."
+        ),
+        "plaus_abort_title": "Programmabbruch: Thermoelement nicht angelegt?",
+        "plaus_abort_text": (
+            "Das Programm wurde aus Sicherheitsgründen abgebrochen,\n"
+            "da die Temperatur nach {sec} s Heizen nur um +{rise:.1f} °C gestiegen ist (aktuell {temp:.0f} °C).\n\n"
+            "Bitte Thermoelement-Sitz prüfen und anschließend neu starten."
+        ),
+        "plaus_btn_ignore": "Warnung ignorieren",
+        "plaus_btn_stop": "Programm abbrechen",
+        "plaus_btn_ok": "OK",
     },
     "en": {
         "app_title": "Jovy RE-7500 Control & Profiler",
@@ -175,13 +210,13 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_folder": "Folder",
         "curve_hyst_lbl": "Hysteresis (°C):",
         "curve_corr_lbl": "Tolerance Corridor (±°C):",
-        "col_seg": "Segment",
+        "col_seg": "Phase",
         "col_dur": "Dur(s)",
         "col_temp": "Target(°C)",
         "col_lh": "L.H.",
         "col_uh": "U.H.",
         "col_fan": "Fan",
-        "seg_edit_title": "Edit Segment",
+        "seg_edit_title": "Edit Phase",
         "seg_name": "Name:",
         "seg_dur": "Duration (s):",
         "seg_temp": "Target (°C):",
@@ -203,6 +238,41 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "in_corridor": "In Corridor",
         "out_corridor": "OUT OF CORRIDOR!",
         "soll_ist_none": "Target/Actual: ---",
+        "tc_guide_title": "Correct Thermocouple (T/C) Positioning",
+        "tc_guide_text": (
+            "Please position the thermocouple (T/C) as shown before starting:\n"
+            "• Lay the bent tip flat on the PCB (min. 3 mm contact)\n"
+            "• Place 1–2 mm next to the component (BGA/IC)"
+        ),
+        "pickup_chk": "Pickup Corridor (s):",
+        "pickup_to": "to",
+        "pickup_max_lbl": "Max hold (s):",
+        "pickup_band_lbl": "Lift chip",
+        "pickup_dlg_title": "Check Chip (Float Test)",
+        "pickup_dlg_text": (
+            "Pickup corridor reached ({temp:.0f} °C) – holding temperature.\n"
+            "Gently nudge the chip with tweezers to verify it floats freely.\n"
+            "Click OK only when ready to lift the chip (starts cooling phase)."
+        ),
+        "pickup_dlg_timer": "Time left before auto-cooling: {sec} s",
+        "pickup_btn_restart": "Restart (Reset Timer)",
+        "pickup_btn_ok": "OK (Lift Chip & Cool)",
+        "plaus_warn_title": "Warning: Check Thermocouple",
+        "plaus_warn_text": (
+            "Thermocouple temperature is barely rising despite active heating\n"
+            "(only +{rise:.1f} °C after {sec} s, current {temp:.0f} °C).\n\n"
+            "Please check that the thermocouple is properly touching the PCB!\n"
+            "Without action, the program will automatically abort shortly."
+        ),
+        "plaus_abort_title": "Program Aborted: Thermocouple Not Attached?",
+        "plaus_abort_text": (
+            "The program was aborted for safety because the temperature only rose by "
+            "+{rise:.1f} °C after {sec} s of heating (current {temp:.0f} °C).\n\n"
+            "Please check thermocouple placement and restart."
+        ),
+        "plaus_btn_ignore": "Ignore Warning",
+        "plaus_btn_stop": "Abort Program",
+        "plaus_btn_ok": "OK",
     },
 }
 

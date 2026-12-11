@@ -56,6 +56,9 @@ class CurveProfile:
     name: str
     hysteresis_c: float = 2.0
     corridor_c: float = 5.0
+    pickup_start_s: Optional[int] = None
+    pickup_end_s: Optional[int] = None
+    pickup_max_hold_s: int = 30
     segments: list[CurveSegment] = field(default_factory=list)
 
     def total_duration_s(self) -> int:
@@ -86,6 +89,9 @@ class CurveProfile:
             "name": self.name,
             "hysteresis_c": self.hysteresis_c,
             "corridor_c": self.corridor_c,
+            "pickup_start_s": self.pickup_start_s,
+            "pickup_end_s": self.pickup_end_s,
+            "pickup_max_hold_s": self.pickup_max_hold_s,
             "segments": [asdict(s) for s in self.segments],
         }
         Path(path).write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -94,10 +100,15 @@ class CurveProfile:
     def from_json_file(cls, path: str | Path) -> "CurveProfile":
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
         segs = [CurveSegment(**s) for s in raw.get("segments", [])]
+        p_start = raw.get("pickup_start_s")
+        p_end = raw.get("pickup_end_s")
         return cls(
             name=raw.get("name", "Unbenannt"),
             hysteresis_c=float(raw.get("hysteresis_c", 2.0)),
             corridor_c=float(raw.get("corridor_c", 5.0)),
+            pickup_start_s=int(p_start) if p_start is not None else None,
+            pickup_end_s=int(p_end) if p_end is not None else None,
+            pickup_max_hold_s=max(5, int(raw.get("pickup_max_hold_s", 30))),
             segments=segs,
         )
 
@@ -163,6 +174,8 @@ def get_builtin_presets() -> dict[str, CurveProfile]:
         "Bleifrei Reflow (SnAgCu ~225°C)": CurveProfile(
             name="Bleifrei Reflow (SnAgCu ~225°C)",
             hysteresis_c=2.0,
+            pickup_start_s=240,
+            pickup_end_s=255,
             segments=[
                 CurveSegment("Preheat (Rampe)", duration_s=90, target_temp_c=130.0, lh_max_level=LH_REFLOW, uh_max_level=UH_OFF),
                 CurveSegment("Soak (Aktivierung)", duration_s=90, target_temp_c=175.0, lh_max_level=LH_REFLOW, uh_max_level=UH_REFLOW),
@@ -174,6 +187,8 @@ def get_builtin_presets() -> dict[str, CurveProfile]:
         "Verbleit Reflow (SnPb ~200°C)": CurveProfile(
             name="Verbleit Reflow (SnPb ~200°C)",
             hysteresis_c=2.0,
+            pickup_start_s=185,
+            pickup_end_s=200,
             segments=[
                 CurveSegment("Preheat (Rampe)", duration_s=75, target_temp_c=120.0, lh_max_level=LH_REFLOW, uh_max_level=UH_OFF),
                 CurveSegment("Soak", duration_s=60, target_temp_c=155.0, lh_max_level=LH_PREHEAT, uh_max_level=UH_REFLOW),
@@ -202,15 +217,25 @@ class TelemetrySample:
 class ProgramController:
     """Executes simple or curve programs on top of JovyStation."""
 
+    PLAUS_MIN_RISE_C: float = 4.0
+    PLAUS_WARN_SECONDS: float = 25.0
+    PLAUS_ABORT_SECONDS: float = 50.0
+
     def __init__(
         self,
         station: JovyStation,
         log_cb: Callable[[str], None],
         safety_max_temp_c: float = 260.0,
+        pickup_cb: Optional[Callable[[float, int], None]] = None,
+        pickup_close_cb: Optional[Callable[[], None]] = None,
+        tc_plaus_cb: Optional[Callable[[str, float, float, int], None]] = None,
     ) -> None:
         self.station = station
         self.log = log_cb
         self.safety_max_temp_c = safety_max_temp_c
+        self.pickup_cb = pickup_cb
+        self.pickup_close_cb = pickup_close_cb
+        self.tc_plaus_cb = tc_plaus_cb
 
         self.mode: str = "IDLE"  # "IDLE", "SIMPLE", "CURVE"
         self.running: bool = False
@@ -223,8 +248,35 @@ class ProgramController:
         self._cooling_stage: bool = False
         self._heating_active: bool = True
         self._last_park_warn_ts: float = 0.0
+        self._pickup_hold_active: bool = False
+        self._pickup_prompt_done: bool = False
+        self._pickup_hold_started_at: float = 0.0
+        self._pickup_hold_temp_c: float = 0.0
+        self._pickup_hold_lh: int = LH_REFLOW
+        self._pickup_hold_uh: int = UH_REFLOW
+        self._plaus_verified: bool = False
+        self._plaus_ignored: bool = False
+        self._plaus_warned: bool = False
+        self._plaus_base_temp_c: Optional[float] = None
+        self._plaus_heat_elapsed_s: float = 0.0
+        self._plaus_last_ts: Optional[float] = None
+        self._plaus_heaters_wanted: bool = False
         self.current_target_c: Optional[float] = None
         self.current_phase_name: str = "Bereit"
+
+    def _reset_plausibility(self) -> None:
+        self._plaus_verified = False
+        self._plaus_ignored = False
+        self._plaus_warned = False
+        self._plaus_base_temp_c = None
+        self._plaus_heat_elapsed_s = 0.0
+        self._plaus_last_ts = None
+        self._plaus_heaters_wanted = False
+
+    def ignore_tc_plausibility_warning(self) -> None:
+        """Allow the current run to continue without further T/C plausibility aborts."""
+        self._plaus_ignored = True
+        self.log("Thermoelement-Plausibilitätswarnung vom Benutzer ignoriert – Programm läuft weiter.")
 
     def start_simple(self, cfg: SimpleProgramConfig, current_status: JovyStatus) -> None:
         if current_status.temp_c is None:
@@ -242,6 +294,9 @@ class ProgramController:
         self._hold_started_at = None
         self._cooling_stage = False
         self._heating_active = True
+        self._pickup_hold_active = False
+        self._pickup_prompt_done = False
+        self._reset_plausibility()
         self.current_target_c = cfg.target_temp_c
         self.current_phase_name = f"Einfach ({cfg.heater_mode} → {cfg.target_temp_c:.0f}°C)"
         self.log(f"Start: {self.current_phase_name}")
@@ -260,19 +315,63 @@ class ProgramController:
         self._hold_started_at = None
         self._cooling_stage = False
         self._heating_active = True
+        self._pickup_hold_active = False
+        self._pickup_prompt_done = False
+        self._reset_plausibility()
         self.current_target_c = self._initial_temp_c
         self.current_phase_name = profile.segments[0].name
         self.log(f"Start Kurve: '{profile.name}' ({profile.total_duration_s()} s)")
 
     def stop(self, reason: str = "Manuell gestoppt", cool_fan_if_park: bool = False) -> None:
         was_running = self.running
+        was_pickup = self._pickup_hold_active
         self.running = False
         self.mode = "IDLE"
+        self._pickup_hold_active = False
         self.current_target_c = None
         self.current_phase_name = "Gestoppt"
+        if was_pickup and self.pickup_close_cb:
+            self.pickup_close_cb()
         self.station.emergency_stop(cool_fan_if_park=cool_fan_if_park)
         if was_running:
             self.log(f"Programm beendet: {reason}")
+
+    def confirm_pickup(self) -> None:
+        """User confirmed chip is floating/lifted: end hold and start cooling phase."""
+        if not self.running or not self._pickup_hold_active:
+            return
+        self._pickup_hold_active = False
+        self.log("Chip-Abheben bestätigt – starte Abkühlphase.")
+        self._jump_to_cooling_or_stop(None, time.time())
+
+    def restart_pickup_hold(self) -> int:
+        """Reset the pickup hold countdown timer back to pickup_max_hold_s."""
+        if not self.running or not self._pickup_hold_active or self.curve_profile is None:
+            return 0
+        self._pickup_hold_started_at = time.time()
+        max_s = max(5, int(self.curve_profile.pickup_max_hold_s))
+        self.log(f"Abhebe-Timer neu gestartet ({max_s} s).")
+        return max_s
+
+    def pickup_remaining_s(self) -> Optional[int]:
+        """Return remaining seconds in pickup hold, or None if not holding."""
+        if not self._pickup_hold_active or self.curve_profile is None:
+            return None
+        rem = self.curve_profile.pickup_max_hold_s - (time.time() - self._pickup_hold_started_at)
+        return max(0, int(round(rem)))
+
+    def _jump_to_cooling_or_stop(self, status: Optional[JovyStatus], now: float) -> None:
+        prof = self.curve_profile
+        if prof is not None:
+            acc = 0.0
+            for seg in prof.segments:
+                if seg.fan_on:
+                    self.start_time = now - acc
+                    if status is not None:
+                        self._apply_heaters(status, LH_OFF, UH_OFF)
+                    return
+                acc += max(1, seg.duration_s)
+        self.stop("Chip abgehoben – Abkühlung (kein Kühlsegment im Profil).", cool_fan_if_park=True)
 
     def step(self, status: JovyStatus) -> Optional[str]:
         """Run one control tick. Returns alert string if a safety stop occurred."""
@@ -301,9 +400,63 @@ class ProgramController:
             self._step_simple(status, now)
         elif self.mode == "CURVE" and self.curve_profile is not None:
             self._step_curve(status, now)
+        if self.running:
+            self._check_tc_plausibility(status, now)
         return None
 
+    def _check_tc_plausibility(self, status: JovyStatus, now: float) -> None:
+        if self._plaus_verified or self._plaus_ignored or not self.running or status.temp_c is None:
+            self._plaus_last_ts = now
+            return
+        heating = self._plaus_heaters_wanted or status.lh_status > LH_OFF or status.uh_status > UH_OFF
+        if not heating:
+            self._plaus_last_ts = now
+            return
+
+        temp = float(status.temp_c)
+        if self._plaus_base_temp_c is None:
+            self._plaus_base_temp_c = temp
+            self._plaus_last_ts = now
+            return
+
+        dt = max(0.0, now - (self._plaus_last_ts if self._plaus_last_ts is not None else now))
+        self._plaus_last_ts = now
+        self._plaus_heat_elapsed_s += dt
+        rise = temp - self._plaus_base_temp_c
+
+        if rise >= self.PLAUS_MIN_RISE_C:
+            self._plaus_verified = True
+            return
+
+        if not self._plaus_warned and self._plaus_heat_elapsed_s >= self.PLAUS_WARN_SECONDS:
+            self._plaus_warned = True
+            self.log(
+                f"WARNUNG: Thermoelement-Plausibilität – nach {self._plaus_heat_elapsed_s:.0f} s "
+                f"Heizen nur +{rise:.1f}°C Anstieg (nicht angelegt?)."
+            )
+            try:
+                self.station.buzzer()
+            except Exception:
+                pass
+            if self.tc_plaus_cb:
+                self.tc_plaus_cb("warn", temp, rise, int(self._plaus_heat_elapsed_s))
+        elif self._plaus_heat_elapsed_s >= self.PLAUS_ABORT_SECONDS:
+            msg = (
+                f"Thermoelement-Plausibilität: nach {self._plaus_heat_elapsed_s:.0f} s Heizen "
+                f"nur +{rise:.1f}°C Anstieg – Programm abgebrochen!"
+            )
+            try:
+                self.station.buzzer()
+            except Exception:
+                pass
+            self.stop(msg, cool_fan_if_park=True)
+            if self.tc_plaus_cb:
+                self.tc_plaus_cb("abort", temp, rise, int(self._plaus_heat_elapsed_s))
+
     def _apply_heaters(self, status: JovyStatus, want_lh: int, want_uh: int) -> None:
+        self._plaus_heaters_wanted = want_lh > LH_OFF or (
+            want_uh > UH_OFF and status.machine_mode == MODE_NORMAL
+        )
         if status.lh_status != want_lh:
             self.station.set_lh_level(want_lh)
         if want_uh > UH_OFF and status.machine_mode != MODE_NORMAL:
@@ -385,8 +538,62 @@ class ProgramController:
     def _step_curve(self, status: JovyStatus, now: float) -> None:
         prof = self.curve_profile
         assert prof is not None
+
+        if self._pickup_hold_active:
+            max_s = max(5, int(prof.pickup_max_hold_s))
+            rem = max_s - (now - self._pickup_hold_started_at)
+            if rem <= 0:
+                self._pickup_hold_active = False
+                self.log(f"Abhebe-Maximalzeit ({max_s} s) abgelaufen – starte Abkühlung.")
+                try:
+                    self.station.buzzer()
+                except Exception:
+                    pass
+                self._jump_to_cooling_or_stop(status, now)
+                if self.pickup_close_cb:
+                    self.pickup_close_cb()
+                return
+            self.current_target_c = self._pickup_hold_temp_c
+            self.current_phase_name = f"Chip-Prüfung (Halten {self._pickup_hold_temp_c:.0f}°C, noch {int(rem) + 1}s)"
+            temp = float(status.temp_c)
+            if temp >= self._pickup_hold_temp_c:
+                self._heating_active = False
+            elif temp <= (self._pickup_hold_temp_c - prof.hysteresis_c):
+                self._heating_active = True
+            if self._heating_active:
+                self._apply_heaters(status, self._pickup_hold_lh, self._pickup_hold_uh)
+            else:
+                self._apply_heaters(status, LH_OFF, UH_OFF)
+            return
+
         elapsed = now - self.start_time
         total = prof.total_duration_s()
+
+        if (
+            not self._pickup_prompt_done
+            and prof.pickup_start_s is not None
+            and prof.pickup_end_s is not None
+            and prof.pickup_end_s > prof.pickup_start_s
+            and elapsed >= prof.pickup_start_s
+        ):
+            seg, _idx, _se, target = prof.setpoint_at(float(prof.pickup_start_s), self._initial_temp_c)
+            max_s = max(5, int(prof.pickup_max_hold_s))
+            self._pickup_prompt_done = True
+            self._pickup_hold_active = True
+            self._pickup_hold_started_at = now
+            self._pickup_hold_temp_c = target
+            self._pickup_hold_lh = seg.lh_max_level if seg and not seg.fan_on else LH_REFLOW
+            self._pickup_hold_uh = seg.uh_max_level if seg and not seg.fan_on else UH_REFLOW
+            self.current_target_c = target
+            self.current_phase_name = f"Chip-Prüfung (Halten {target:.0f}°C, noch {max_s}s)"
+            self.log(f"Abhebe-Korridor erreicht ({target:.0f}°C) – warte auf Schwimm-Test (max. {max_s} s).")
+            try:
+                self.station.buzzer()
+            except Exception:
+                pass
+            if self.pickup_cb:
+                self.pickup_cb(target, max_s)
+            return
 
         if elapsed >= total:
             if status.machine_mode == MODE_PARK and status.fan_on:
