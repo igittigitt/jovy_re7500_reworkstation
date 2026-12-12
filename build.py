@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -67,17 +68,28 @@ def main() -> int:
         write_version(old_text, target)
 
     ver_str = f"{target[0]}.{target[1]}.{target[2]}"
-    print(f"Building JovyRE7500Control v{ver_str}...")
+    default_exe = ROOT / "dist" / "JovyRE7500Control.exe"
+    exe_name = "JovyRE7500Control"
+    if default_exe.exists():
+        try:
+            with default_exe.open("r+b"):
+                pass
+        except OSError:
+            exe_name = f"JovyRE7500Control_v{ver_str}"
+            print(f"Note: {default_exe.name} is currently running; building dist/{exe_name}.exe instead.")
 
+    print(f"Building {exe_name} v{ver_str}...")
+
+    env = {**os.environ, "JOVY_EXE_NAME": exe_name}
     cmd = [find_pyinstaller(), "--noconfirm", str(SPEC_FILE)]
-    result = subprocess.run(cmd, cwd=ROOT)
+    result = subprocess.run(cmd, cwd=ROOT, env=env)
     if result.returncode != 0:
         if not args.no_bump:
             VERSION_FILE.write_text(old_text, encoding="utf-8")
             print(f"Build failed; restored version to {current[0]}.{current[1]}.{current[2]}", file=sys.stderr)
         return result.returncode
 
-    print(f"Build succeeded: dist/JovyRE7500Control.exe (v{ver_str})")
+    print(f"Build succeeded: dist/{exe_name}.exe (v{ver_str})")
     return 0
 
 

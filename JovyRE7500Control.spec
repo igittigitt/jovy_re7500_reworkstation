@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import os
 import re
 from pathlib import Path
 from PyInstaller.utils.win32.versioninfo import (
@@ -74,7 +75,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='JovyRE7500Control',
+    name=os.environ.get('JOVY_EXE_NAME', 'JovyRE7500Control'),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

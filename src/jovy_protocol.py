@@ -316,7 +316,7 @@ class JovyStation:
                     self.lh_up()
                 else:
                     self.lh_down()
-                time.sleep(0.08)
+                time.sleep(0.15)
                 status = self.read_status()
             return status
 
@@ -339,7 +339,7 @@ class JovyStation:
                     self.uh_up()
                 else:
                     self.uh_down()
-                time.sleep(0.08)
+                time.sleep(0.15)
                 status = self.read_status()
             return status
 

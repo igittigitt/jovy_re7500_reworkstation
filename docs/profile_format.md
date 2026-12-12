@@ -22,6 +22,7 @@ Dieses Dokument beschreibt das JSON-Dateiformat für Löt- und Entlötprofile vo
   "pickup_start_s": 240,
   "pickup_end_s": 255,
   "pickup_max_hold_s": 30,
+  "preheat_start_temp_c": 50.0,
   "segments": [
     {
       "name": "Preheat (Rampe)",
@@ -45,6 +46,8 @@ Dieses Dokument beschreibt das JSON-Dateiformat für Löt- und Entlötprofile vo
 | `pickup_start_s` | `integer \| null` | `null` | Optionaler frühester Zeitpunkt (in Sekunden ab Profilstart) zum Abheben des Chips (als grüner Korridor im Graphen markiert). |
 | `pickup_end_s` | `integer \| null` | `null` | Optionaler spätester Zeitpunkt (in Sekunden ab Profilstart) zum Abheben des Chips. |
 | `pickup_max_hold_s` | `integer` | `30` | Maximale Haltezeit (in Sekunden) beim Schwimm-Test-Dialog, bevor automatisch die Abkühlphase startet (kann im Dialog per „Restart“ zurückgesetzt werden). |
+| `preheat_start_temp_c` | `number` | `50.0` | Start-Vorwärmtemperatur (°C): Vor dem eigentlichen Kurvenstart heizt die Unterhitze auf diesen Wert vor (`0` = deaktiviert). |
+| `wait_for_target` | `boolean` | `true` | Bei `true` wartet die Steuerung am Ende einer Heizphase, bis die Ist-Temperatur mindestens `target_temp_c - corridor_c` erreicht hat, bevor das nächste Segment startet. |
 | `segments` | `array` | `[]` | Geordnete Liste von `CurveSegment`-Objekten (mindestens 1 Segment). |
 
 ### Segment-Felder (`CurveSegment`)
@@ -57,6 +60,7 @@ Dieses Dokument beschreibt das JSON-Dateiformat für Löt- und Entlötprofile vo
 | `lh_max_level` | `integer` | `3` (`REFLOW`) | Maximal erlaubte Leistungsstufe der **Unterhitze (L.H.)** während dieses Segments. |
 | `uh_max_level` | `integer` | `1` (`OFF`) | Maximal erlaubte Leistungsstufe der **Oberhitze (U.H.)** während dieses Segments. |
 | `fan_on` | `boolean` | `false` | `true` für Abkühlsegmente: schaltet beide Heizer auf `OFF` (`1`) und aktiviert den Kühllüfter (funktioniert hardwareseitig nur im `PARK` Mode). |
+| `pickup` | `boolean` | `false` | `true` kennzeichnet eine Entlöt-/Abhebe-Phase (in der Grafik farblich und mit Pickup-Symbol hervorgehoben; dient auch als automatisches Abhebe-Fenster, falls `pickup_start_s`/`pickup_end_s` nicht gesetzt sind). |
 
 ---
 
@@ -80,9 +84,9 @@ Dieses Dokument beschreibt das JSON-Dateiformat für Löt- und Entlötprofile vo
    - Die IR-Keramikstrahler der RE-7500 heizen nach dem Abschalten noch ca. **10–15 Sekunden** nach (Überschwingen).
    - Bei empfindlichen Bauteilen die Peak-Zieltemperatur im Profil ggf. **5–10 °C unter** dem absoluten Datenblatt-Maximum (`T_peak_max`) ansetzen oder vor dem Peak eine kürzere/sanftere Stufe (`uh_max_level = 2` statt `3`) wählen.
 3. **Unterhitze vs. Oberhitze sinnvoll kombinieren:**
-   - **Preheat:** Primär Unterhitze (`lh_max_level = 3`, `uh_max_level = 1`), um das PCB gleichmäßig vorzuwärmen und Verzug zu vermeiden.
-   - **Soak:** Unterhitze halten (`lh_max_level = 2` oder `3`), Oberhitze sanft zuschalten (`uh_max_level = 2`).
-   - **Reflow / Peak:** Unterhitze stabilisierend (`lh_max_level = 2` oder `3`), Oberhitze auf `2` (`REFLOW`) oder bei großen BGAs/bleifrei auf `3` (`FAST REFLOW`).
+   - **Preheat:** Unterhitze (`lh_max_level = 3`), ggf. Oberhitze sanft (`uh_max_level = 2`, `REFLOW`) mitlaufen lassen, damit der Keramikstrahler bis zur Soak-Phase bereits vorgewärmt ist.
+   - **Soak:** Unterhitze halten (`lh_max_level = 3`), Oberhitze (`uh_max_level = 2`).
+   - **Reflow / Peak:** Unterhitze stabilisierend (`lh_max_level = 3`), Oberhitze auf `2` (`REFLOW`) oder bei großen BGAs/bleifrei auf `3` (`FAST REFLOW`).
    - **Cooldown:** `fan_on: true`, `lh_max_level: 1`, `uh_max_level: 1`.
 4. **Sicherheit:**
    - Standard-Sicherheitsgrenze in der Software ist `260 °C` (bei `Ist >= SafetyMax` erfolgt Not-Aus).
@@ -96,18 +100,20 @@ Dieses Dokument beschreibt das JSON-Dateiformat für Löt- und Entlötprofile vo
   "name": "BGA_Generic_SnAgCu_225C",
   "hysteresis_c": 2.0,
   "corridor_c": 5.0,
+  "pickup_start_s": 275,
+  "pickup_end_s": 290,
   "segments": [
     {
       "name": "Preheat (Rampe)",
-      "duration_s": 90,
+      "duration_s": 120,
       "target_temp_c": 130.0,
       "lh_max_level": 3,
-      "uh_max_level": 1,
+      "uh_max_level": 2,
       "fan_on": false
     },
     {
       "name": "Soak (Aktivierung)",
-      "duration_s": 90,
+      "duration_s": 80,
       "target_temp_c": 175.0,
       "lh_max_level": 3,
       "uh_max_level": 2,
@@ -115,7 +121,7 @@ Dieses Dokument beschreibt das JSON-Dateiformat für Löt- und Entlötprofile vo
     },
     {
       "name": "Reflow (Peak)",
-      "duration_s": 60,
+      "duration_s": 75,
       "target_temp_c": 225.0,
       "lh_max_level": 3,
       "uh_max_level": 3,
@@ -125,7 +131,7 @@ Dieses Dokument beschreibt das JSON-Dateiformat für Löt- und Entlötprofile vo
       "name": "Peak Halten",
       "duration_s": 15,
       "target_temp_c": 225.0,
-      "lh_max_level": 2,
+      "lh_max_level": 3,
       "uh_max_level": 2,
       "fan_on": false
     },

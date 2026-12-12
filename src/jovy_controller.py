@@ -11,12 +11,14 @@ from typing import Callable, Optional
 
 from jovy_protocol import (
     LH_FAST_REFLOW,
+    LH_NAMES,
     LH_OFF,
     LH_PREHEAT,
     LH_REFLOW,
     MODE_NORMAL,
     MODE_PARK,
     UH_FAST_REFLOW,
+    UH_NAMES,
     UH_OFF,
     UH_REFLOW,
     JovyStation,
@@ -47,6 +49,7 @@ class CurveSegment:
     lh_max_level: int = LH_REFLOW
     uh_max_level: int = UH_OFF
     fan_on: bool = False
+    pickup: bool = False
 
 
 @dataclass
@@ -59,10 +62,28 @@ class CurveProfile:
     pickup_start_s: Optional[int] = None
     pickup_end_s: Optional[int] = None
     pickup_max_hold_s: int = 30
+    preheat_start_temp_c: float = 50.0
+    wait_for_target: bool = True
     segments: list[CurveSegment] = field(default_factory=list)
 
     def total_duration_s(self) -> int:
         return sum(max(1, s.duration_s) for s in self.segments)
+
+    def effective_pickup_window(self) -> tuple[Optional[int], Optional[int]]:
+        """Return (start_s, end_s) from explicit corridor or first pickup-marked phase."""
+        if (
+            self.pickup_start_s is not None
+            and self.pickup_end_s is not None
+            and self.pickup_end_s > self.pickup_start_s
+        ):
+            return self.pickup_start_s, self.pickup_end_s
+        acc = 0
+        for seg in self.segments:
+            dur = max(1, seg.duration_s)
+            if seg.pickup:
+                return acc, acc + dur
+            acc += dur
+        return None, None
 
     def setpoint_at(self, elapsed_s: float, initial_temp_c: float) -> tuple[Optional[CurveSegment], int, float, float]:
         """Return (current_segment, seg_index, seg_elapsed_s, target_temp_c) at elapsed_s."""
@@ -92,6 +113,8 @@ class CurveProfile:
             "pickup_start_s": self.pickup_start_s,
             "pickup_end_s": self.pickup_end_s,
             "pickup_max_hold_s": self.pickup_max_hold_s,
+            "preheat_start_temp_c": self.preheat_start_temp_c,
+            "wait_for_target": self.wait_for_target,
             "segments": [asdict(s) for s in self.segments],
         }
         Path(path).write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -109,6 +132,8 @@ class CurveProfile:
             pickup_start_s=int(p_start) if p_start is not None else None,
             pickup_end_s=int(p_end) if p_end is not None else None,
             pickup_max_hold_s=max(5, int(raw.get("pickup_max_hold_s", 30))),
+            preheat_start_temp_c=float(raw.get("preheat_start_temp_c", 50.0)),
+            wait_for_target=bool(raw.get("wait_for_target", True)),
             segments=segs,
         )
 
@@ -166,6 +191,7 @@ def get_builtin_presets() -> dict[str, CurveProfile]:
         "Pre-Profile 60°C (Nur Unterhitze)": CurveProfile(
             name="Pre-Profile 60°C (Nur Unterhitze)",
             hysteresis_c=2.0,
+            preheat_start_temp_c=0.0,
             segments=[
                 CurveSegment("Vorwärmen bis 60°C", duration_s=90, target_temp_c=60.0, lh_max_level=LH_REFLOW, uh_max_level=UH_OFF),
                 CurveSegment("Halten 60°C", duration_s=30, target_temp_c=60.0, lh_max_level=LH_PREHEAT, uh_max_level=UH_OFF),
@@ -174,26 +200,26 @@ def get_builtin_presets() -> dict[str, CurveProfile]:
         "Bleifrei Reflow (SnAgCu ~225°C)": CurveProfile(
             name="Bleifrei Reflow (SnAgCu ~225°C)",
             hysteresis_c=2.0,
-            pickup_start_s=240,
-            pickup_end_s=255,
+            pickup_start_s=275,
+            pickup_end_s=290,
             segments=[
-                CurveSegment("Preheat (Rampe)", duration_s=90, target_temp_c=130.0, lh_max_level=LH_REFLOW, uh_max_level=UH_OFF),
-                CurveSegment("Soak (Aktivierung)", duration_s=90, target_temp_c=175.0, lh_max_level=LH_REFLOW, uh_max_level=UH_REFLOW),
-                CurveSegment("Reflow (Peak)", duration_s=60, target_temp_c=225.0, lh_max_level=LH_REFLOW, uh_max_level=UH_FAST_REFLOW),
-                CurveSegment("Peak Halten", duration_s=15, target_temp_c=225.0, lh_max_level=LH_PREHEAT, uh_max_level=UH_REFLOW),
+                CurveSegment("Preheat (Rampe)", duration_s=120, target_temp_c=130.0, lh_max_level=LH_REFLOW, uh_max_level=UH_REFLOW),
+                CurveSegment("Soak (Aktivierung)", duration_s=80, target_temp_c=175.0, lh_max_level=LH_REFLOW, uh_max_level=UH_REFLOW),
+                CurveSegment("Reflow (Peak)", duration_s=75, target_temp_c=225.0, lh_max_level=LH_REFLOW, uh_max_level=UH_FAST_REFLOW),
+                CurveSegment("Peak Halten", duration_s=15, target_temp_c=225.0, lh_max_level=LH_REFLOW, uh_max_level=UH_REFLOW, pickup=True),
                 CurveSegment("Abkühlen (Park Mode)", duration_s=90, target_temp_c=60.0, lh_max_level=LH_OFF, uh_max_level=UH_OFF, fan_on=True),
             ],
         ),
         "Verbleit Reflow (SnPb ~200°C)": CurveProfile(
             name="Verbleit Reflow (SnPb ~200°C)",
             hysteresis_c=2.0,
-            pickup_start_s=185,
-            pickup_end_s=200,
+            pickup_start_s=225,
+            pickup_end_s=240,
             segments=[
-                CurveSegment("Preheat (Rampe)", duration_s=75, target_temp_c=120.0, lh_max_level=LH_REFLOW, uh_max_level=UH_OFF),
-                CurveSegment("Soak", duration_s=60, target_temp_c=155.0, lh_max_level=LH_PREHEAT, uh_max_level=UH_REFLOW),
-                CurveSegment("Reflow (Peak)", duration_s=50, target_temp_c=200.0, lh_max_level=LH_REFLOW, uh_max_level=UH_REFLOW),
-                CurveSegment("Peak Halten", duration_s=15, target_temp_c=200.0, lh_max_level=LH_PREHEAT, uh_max_level=UH_REFLOW),
+                CurveSegment("Preheat (Rampe)", duration_s=100, target_temp_c=120.0, lh_max_level=LH_REFLOW, uh_max_level=UH_REFLOW),
+                CurveSegment("Soak", duration_s=60, target_temp_c=155.0, lh_max_level=LH_REFLOW, uh_max_level=UH_REFLOW),
+                CurveSegment("Reflow (Peak)", duration_s=65, target_temp_c=200.0, lh_max_level=LH_REFLOW, uh_max_level=UH_REFLOW),
+                CurveSegment("Peak Halten", duration_s=15, target_temp_c=200.0, lh_max_level=LH_PREHEAT, uh_max_level=UH_REFLOW, pickup=True),
                 CurveSegment("Abkühlen (Park Mode)", duration_s=90, target_temp_c=60.0, lh_max_level=LH_OFF, uh_max_level=UH_OFF, fan_on=True),
             ],
         ),
@@ -217,9 +243,10 @@ class TelemetrySample:
 class ProgramController:
     """Executes simple or curve programs on top of JovyStation."""
 
-    PLAUS_MIN_RISE_C: float = 4.0
-    PLAUS_WARN_SECONDS: float = 25.0
-    PLAUS_ABORT_SECONDS: float = 50.0
+    PLAUS_MIN_RISE_C: float = 3.0
+    PLAUS_WARN_SECONDS: float = 60.0
+    PLAUS_ABORT_SECONDS: float = 120.0
+    CORRIDOR_RESUME_DELAY_S: float = 5.0
 
     def __init__(
         self,
@@ -250,6 +277,12 @@ class ProgramController:
         self._last_park_warn_ts: float = 0.0
         self._pickup_hold_active: bool = False
         self._pickup_prompt_done: bool = False
+        self._preheating_to_start: bool = False
+        self._curve_elapsed_s: float = 0.0
+        self._last_curve_step_ts: Optional[float] = None
+        self._waiting_for_target_logged_idx: Optional[int] = None
+        self._waiting_for_corridor: bool = False
+        self._corridor_resume_at: Optional[float] = None
         self._pickup_hold_started_at: float = 0.0
         self._pickup_hold_temp_c: float = 0.0
         self._pickup_hold_lh: int = LH_REFLOW
@@ -296,6 +329,9 @@ class ProgramController:
         self._heating_active = True
         self._pickup_hold_active = False
         self._pickup_prompt_done = False
+        self._preheating_to_start = False
+        self._waiting_for_corridor = False
+        self._corridor_resume_at = None
         self._reset_plausibility()
         self.current_target_c = cfg.target_temp_c
         self.current_phase_name = f"Einfach ({cfg.heater_mode} → {cfg.target_temp_c:.0f}°C)"
@@ -317,10 +353,25 @@ class ProgramController:
         self._heating_active = True
         self._pickup_hold_active = False
         self._pickup_prompt_done = False
+        self._curve_elapsed_s = 0.0
+        self._last_curve_step_ts = self.start_time
+        self._waiting_for_target_logged_idx = None
+        self._waiting_for_corridor = False
+        self._corridor_resume_at = None
         self._reset_plausibility()
-        self.current_target_c = self._initial_temp_c
-        self.current_phase_name = profile.segments[0].name
-        self.log(f"Start Kurve: '{profile.name}' ({profile.total_duration_s()} s)")
+        if profile.preheat_start_temp_c > 0 and self._initial_temp_c < profile.preheat_start_temp_c:
+            self._preheating_to_start = True
+            self.current_target_c = profile.preheat_start_temp_c
+            self.current_phase_name = f"Vorwärmen auf {profile.preheat_start_temp_c:.0f}°C"
+            self.log(
+                f"Start Kurve: '{profile.name}' – wärme zuerst mit Unterhitze auf "
+                f"{profile.preheat_start_temp_c:.0f}°C vor (aktuell {self._initial_temp_c:.0f}°C)..."
+            )
+        else:
+            self._preheating_to_start = False
+            self.current_target_c = self._initial_temp_c
+            self.current_phase_name = profile.segments[0].name
+            self.log(f"Start Kurve: '{profile.name}' ({profile.total_duration_s()} s)")
 
     def stop(self, reason: str = "Manuell gestoppt", cool_fan_if_park: bool = False) -> None:
         was_running = self.running
@@ -328,6 +379,9 @@ class ProgramController:
         self.running = False
         self.mode = "IDLE"
         self._pickup_hold_active = False
+        self._preheating_to_start = False
+        self._waiting_for_corridor = False
+        self._corridor_resume_at = None
         self.current_target_c = None
         self.current_phase_name = "Gestoppt"
         if was_pickup and self.pickup_close_cb:
@@ -367,6 +421,11 @@ class ProgramController:
             for seg in prof.segments:
                 if seg.fan_on:
                     self.start_time = now - acc
+                    self._curve_elapsed_s = acc
+                    self._last_curve_step_ts = now
+                    self._waiting_for_target_logged_idx = None
+                    self._waiting_for_corridor = False
+                    self._corridor_resume_at = None
                     if status is not None:
                         self._apply_heaters(status, LH_OFF, UH_OFF)
                     return
@@ -400,12 +459,18 @@ class ProgramController:
             self._step_simple(status, now)
         elif self.mode == "CURVE" and self.curve_profile is not None:
             self._step_curve(status, now)
-        if self.running:
+        if self.running and not self._preheating_to_start:
             self._check_tc_plausibility(status, now)
         return None
 
     def _check_tc_plausibility(self, status: JovyStatus, now: float) -> None:
-        if self._plaus_verified or self._plaus_ignored or not self.running or status.temp_c is None:
+        if (
+            self._plaus_verified
+            or self._plaus_ignored
+            or not self.running
+            or status.temp_c is None
+            or self._waiting_for_corridor
+        ):
             self._plaus_last_ts = now
             return
         heating = self._plaus_heaters_wanted or status.lh_status > LH_OFF or status.uh_status > UH_OFF
@@ -458,7 +523,9 @@ class ProgramController:
             want_uh > UH_OFF and status.machine_mode == MODE_NORMAL
         )
         if status.lh_status != want_lh:
-            self.station.set_lh_level(want_lh)
+            new_st = self.station.set_lh_level(want_lh)
+            if new_st.lh_status != want_lh:
+                self.log(f"Warnung: LOWER konnte nicht auf {LH_NAMES.get(want_lh)} geschaltet werden (ist {new_st.lh_name}).")
         if want_uh > UH_OFF and status.machine_mode != MODE_NORMAL:
             now = time.time()
             if now - self._last_park_warn_ts > 5.0:
@@ -467,7 +534,9 @@ class ProgramController:
             if status.uh_status != UH_OFF:
                 self.station.set_uh_level(UH_OFF)
         elif status.uh_status != want_uh:
-            self.station.set_uh_level(want_uh)
+            new_st = self.station.set_uh_level(want_uh)
+            if new_st.uh_status != want_uh:
+                self.log(f"Warnung: UPPER konnte nicht auf {UH_NAMES.get(want_uh)} geschaltet werden (ist {new_st.uh_name}).")
 
     def _step_simple(self, status: JovyStatus, now: float) -> None:
         cfg = self.simple_cfg
@@ -539,7 +608,31 @@ class ProgramController:
         prof = self.curve_profile
         assert prof is not None
 
+        if self._preheating_to_start:
+            temp = float(status.temp_c)
+            if temp >= prof.preheat_start_temp_c:
+                self._preheating_to_start = False
+                self.start_time = now
+                self._curve_elapsed_s = 0.0
+                self._last_curve_step_ts = now
+                self._waiting_for_target_logged_idx = None
+                self._waiting_for_corridor = False
+                self._corridor_resume_at = None
+                self._initial_temp_c = temp
+                self._reset_plausibility()
+                self.log(f"Starttemperatur {prof.preheat_start_temp_c:.0f}°C erreicht – Kurvenprofil startet jetzt!")
+                try:
+                    self.station.buzzer()
+                except Exception:
+                    pass
+            else:
+                self.current_target_c = prof.preheat_start_temp_c
+                self.current_phase_name = f"Vorwärmen auf {prof.preheat_start_temp_c:.0f}°C ({temp:.0f}°C)"
+                self._apply_heaters(status, LH_REFLOW, UH_OFF)
+                return
+
         if self._pickup_hold_active:
+            self._last_curve_step_ts = now
             max_s = max(5, int(prof.pickup_max_hold_s))
             rem = max_s - (now - self._pickup_hold_started_at)
             if rem <= 0:
@@ -566,17 +659,80 @@ class ProgramController:
                 self._apply_heaters(status, LH_OFF, UH_OFF)
             return
 
-        elapsed = now - self.start_time
+        dt = max(0.0, now - self._last_curve_step_ts) if self._last_curve_step_ts is not None else 0.0
+        self._last_curve_step_ts = now
+
+        p_start, p_end = prof.effective_pickup_window()
+        before_pickup = (
+            not self._pickup_prompt_done
+            and (p_start is None or self._curve_elapsed_s < p_start)
+        )
+        waiting_for_target = False
+        if prof.wait_for_target and before_pickup:
+            cur_seg, cur_idx, _se, cur_target = prof.setpoint_at(self._curve_elapsed_s, self._initial_temp_c)
+            if cur_seg is not None and not cur_seg.fan_on and not cur_seg.pickup:
+                prev_target = (
+                    self._initial_temp_c
+                    if cur_idx == 0
+                    else prof.segments[cur_idx - 1].target_temp_c
+                )
+                seg_end_s = sum(max(1, s.duration_s) for s in prof.segments[: cur_idx + 1])
+                tol = prof.corridor_c if prof.corridor_c > 0 else prof.hysteresis_c
+                cur_temp = float(status.temp_c)
+                if cur_temp < (cur_target - tol):
+                    waiting_for_target = True
+                    self._corridor_resume_at = None
+                    self.start_time = now - self._curve_elapsed_s
+                    if not self._waiting_for_corridor:
+                        self.log(
+                            f"Phase '{cur_seg.name}': Temperatur ({status.temp_c}°C) unter Korridor "
+                            f"(Soll {cur_target:.0f}°C - {tol:.0f}°C) – Kurve pausiert."
+                        )
+                elif self._waiting_for_corridor:
+                    if self._corridor_resume_at is None:
+                        self._corridor_resume_at = now + self.CORRIDOR_RESUME_DELAY_S
+                        self.log(
+                            f"Temperatur ({status.temp_c}°C) wieder im Korridor – halte noch "
+                            f"{self.CORRIDOR_RESUME_DELAY_S:.0f} s inne vor Fortsetzung."
+                        )
+                    if now < self._corridor_resume_at:
+                        waiting_for_target = True
+                        self.start_time = now - self._curve_elapsed_s
+                elif (
+                    cur_seg.target_temp_c > prev_target
+                    and self._curve_elapsed_s + dt >= seg_end_s
+                    and cur_temp < (cur_seg.target_temp_c - tol)
+                ):
+                    self._curve_elapsed_s = float(seg_end_s)
+                    self.start_time = now - self._curve_elapsed_s
+                    waiting_for_target = True
+                    if self._waiting_for_target_logged_idx != cur_idx:
+                        self._waiting_for_target_logged_idx = cur_idx
+                        self.log(
+                            f"Phase '{cur_seg.name}' erreicht Zeitende bei {status.temp_c}°C "
+                            f"(Ziel {cur_seg.target_temp_c:.0f}°C) – warte auf Temperaturanstieg."
+                        )
+
+        if not waiting_for_target:
+            if self._waiting_for_corridor:
+                self.log(f"Temperatur ({status.temp_c}°C) stabil im Korridor – Kurve läuft weiter.")
+            self._corridor_resume_at = None
+            self._curve_elapsed_s += dt
+            self._waiting_for_target_logged_idx = None
+
+        self._waiting_for_corridor = waiting_for_target
+
+        elapsed = self._curve_elapsed_s
         total = prof.total_duration_s()
 
         if (
             not self._pickup_prompt_done
-            and prof.pickup_start_s is not None
-            and prof.pickup_end_s is not None
-            and prof.pickup_end_s > prof.pickup_start_s
-            and elapsed >= prof.pickup_start_s
+            and p_start is not None
+            and p_end is not None
+            and p_end > p_start
+            and elapsed >= p_start
         ):
-            seg, _idx, _se, target = prof.setpoint_at(float(prof.pickup_start_s), self._initial_temp_c)
+            seg, _idx, _se, target = prof.setpoint_at(float(p_start), self._initial_temp_c)
             max_s = max(5, int(prof.pickup_max_hold_s))
             self._pickup_prompt_done = True
             self._pickup_hold_active = True
@@ -609,7 +765,12 @@ class ProgramController:
         assert seg is not None
         self.current_target_c = target
         rem = max(0, int(seg.duration_s - seg_elapsed))
-        self.current_phase_name = f"{idx + 1}/{len(prof.segments)}: {seg.name} (noch {rem}s)"
+        if waiting_for_target:
+            self.current_phase_name = (
+                f"{idx + 1}/{len(prof.segments)}: {seg.name} (Warte auf {seg.target_temp_c:.0f}°C)"
+            )
+        else:
+            self.current_phase_name = f"{idx + 1}/{len(prof.segments)}: {seg.name} (noch {rem}s)"
 
         if seg.fan_on:
             self._apply_heaters(status, LH_OFF, UH_OFF)
