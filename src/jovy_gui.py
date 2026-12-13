@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import webbrowser
 import zlib
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -249,6 +250,7 @@ class JovyApp(tk.Tk):
         self.var_lang = tk.StringVar(value=self._lang)
         self._selected_port: Optional[str] = None
         self._conn_dialog: Optional[tk.Toplevel] = None
+        self._about_dialog: Optional[tk.Toplevel] = None
         self._pickup_dialog: Optional[tk.Toplevel] = None
         self._plaus_dialog: Optional[tk.Toplevel] = None
         self._dlg_cmb_port: Optional[ttk.Combobox] = None
@@ -391,7 +393,61 @@ class JovyApp(tk.Tk):
         settings_menu.add_cascade(label=self._t("menu_language"), menu=lang_menu)
         menubar.add_cascade(label=self._t("menu_settings"), menu=settings_menu)
 
+        help_menu = tk.Menu(menubar, tearoff=0)
+        help_menu.add_command(label=self._t("menu_about"), command=self._open_about_dialog)
+        menubar.add_cascade(label=self._t("menu_help"), menu=help_menu)
+
         self.config(menu=menubar)
+
+    def _open_about_dialog(self) -> None:
+        if self._about_dialog is not None and self._about_dialog.winfo_exists():
+            self._about_dialog.lift()
+            self._about_dialog.focus_force()
+            return
+
+        repo_url = "https://github.com/igittigitt/jovy_re7500_reworkstation"
+        dlg = tk.Toplevel(self)
+        dlg.title(self._t("about_title"))
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        self._about_dialog = dlg
+
+        frame = ttk.Frame(dlg, padding=18)
+        frame.pack(fill="both", expand=True)
+
+        ttk.Label(
+            frame,
+            text=f"{self._t('app_title')} v{__version__}",
+            font=("Segoe UI", 11, "bold"),
+        ).pack(anchor="w", pady=(0, 6))
+
+        ttk.Label(frame, text=self._t("about_desc"), wraplength=380, justify="left").pack(
+            anchor="w", pady=(0, 10)
+        )
+
+        ttk.Label(frame, text="(c) 2026 by igittigitt", font=("Segoe UI", 9, "bold")).pack(
+            anchor="w", pady=(0, 6)
+        )
+
+        link_row = ttk.Frame(frame)
+        link_row.pack(anchor="w", pady=(0, 14))
+        ttk.Label(link_row, text=self._t("about_repo")).pack(side="left", padx=(0, 6))
+        link_lbl = tk.Label(
+            link_row,
+            text=repo_url,
+            fg="#0066cc",
+            cursor="hand2",
+            font=("Segoe UI", 9, "underline"),
+        )
+        link_lbl.pack(side="left")
+        link_lbl.bind("<Button-1>", lambda _e: webbrowser.open_new_tab(repo_url))
+
+        ttk.Button(frame, text=self._t("about_close"), command=dlg.destroy).pack(anchor="e")
+
+        dlg.update_idletasks()
+        x = self.winfo_rootx() + max(0, (self.winfo_width() - dlg.winfo_width()) // 2)
+        y = self.winfo_rooty() + max(0, (self.winfo_height() - dlg.winfo_height()) // 2)
+        dlg.geometry(f"+{x}+{y}")
 
     def _open_connection_dialog(self) -> None:
         if self._conn_dialog is not None and self._conn_dialog.winfo_exists():
