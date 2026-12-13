@@ -1,6 +1,7 @@
 .venv/
 build/
-dist/
+dist/*
+!dist/JovyRE7500Control.exe
 __pycache__/
 *.pyc
 *.pyo
